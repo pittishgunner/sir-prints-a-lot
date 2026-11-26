@@ -1,0 +1,78 @@
+# Sir prints-a-lot (code name Printer Share)
+
+A Home Assistant app that shows a Bambu Lab printer (built on a P2S + AMS) to
+family and friends without HA accounts: camera, status, history, costs,
+filament, the "Up next" queue, printing from the queue (via the PC bridge),
+users and permissions.
+
+One public GitHub repository, used by more than one household: every install
+runs the same code from it. What differs per install lives in the app's
+**options** (Configuration tab) and, on each PC, in the git-ignored
+`local.json` (see `local.example.json`) and `CLAUDE.local.md` (that owner's own
+setup and rules: read it too when it exists). Never write one household's
+addresses, entity ids, names or paths into tracked files.
+
+It's a **personal family-and-friends project**, never sold: keep logins long
+(sliding sessions, nobody nagged to re-login) and features practical, not
+enterprise-grade. End goal: a PWA that replaces Bambu Handy, with the printer
+in LAN-only mode (not started; see "Later").
+
+## Layout
+
+| Path | What |
+|---|---|
+| `repository.yaml` | Makes this repo an HA app repository (Settings → Apps → Repositories) |
+| `printer_share/` | The HA app (config.yaml, Dockerfile, app/). HA builds it on the device |
+| `printer_share/app/server.py` | aiohttp server: auth middleware, routes, auto-start, bridge API, go2rtc proxy. Its docstring lists every endpoint |
+| `printer_share/app/auth.py` | Users, roles, permissions, sessions, activity log (MariaDB) |
+| `printer_share/app/db.py` | MariaDB bootstrap (own `printer_share` db + user via the Supervisor `mysql` service) + schema |
+| `printer_share/app/stores.py` | Notes, favourites, deleted runs, queue, events, projects, spools (+ swap checks), nozzles (MariaDB-backed stores) |
+| `printer_share/app/eta.py` | Up next "all done" (2.5): back to back and realistic, learned from the history (pure functions) |
+| `printer_share/app/swaps.py` | Swap questions (2.3): page box under the AMS, phone pushes with answer buttons, nozzle "swapped to N2?" |
+| `printer_share/app/history.py` | Print history (local recorder + Bambu Cloud), costs, filament report, `sensor.printer_history`, imports (2.6) |
+| `printer_share/app/www/` | index (app.js, drawer.*, charts.*), login, account (account.*), PWA files |
+| `bridge/` | Print bridge on a Windows PC (tray app; opens Bambu Studio, slices, sends; camera plate check). See `bridge/README.md` |
+| `tools/pshare/pshare.py` | CLI for Claude sessions: comments, queue, spools, nozzles, swap questions (token, LAN only, never prints) |
+| `tools/import_app/import_app.py` | Export another printer app's data, import it into a fresh install (2.6) |
+| `tools/mirror_print_files.ps1` | Mirrors a PC folder's *.3mf/*.stl to the HA share for downloads |
+| `docs/ha-setup.md` | Everything an install needs around the app in HA (integration, MariaDB, helpers, camera, automations) |
+| `tests/` | `run_tests.ps1` (throwaway MariaDB on :3399), `test_auth.py`, `test_ledger.py` (spool ledger), `test_nozzles.py`, `test_swaps.py`, `test_projects.py`, `test_eta.py`, `test_previews.py`, `test_import.py`, `preview.py` |
+
+## Working rules
+
+- **Never press ▶ / start a print**, never switch auto-start on: that's the printer owner's decision (the API refuses the token anyway).
+- **Viewers read the page**: no private details (names, gifts, photos) in comments, queue titles, project names or anything shown on it.
+- **Don't test on live data**: no real adds or edits through the live API to "try" something. Use `tests/run_tests.ps1` or instantly reverted toggles.
+- **Slug stays `printer_share`**. Renaming it makes HA see a new app and loses `/data` (options; the DB password in `db.json` is recreated, the MariaDB data stays). Only the display name (and the option `site_name`) is "Sir prints-a-lot".
+- **Per-install values are options, not code** (2.6): `site_name`, `currency`, `public_url`, `notify_service`, entity ids (`power_entity`, `plate_entity`, ...). New option = add it to `config.yaml`'s schema (HA drops unknown options) and to `docs/ha-setup.md`.
+- Clean up after yourself: remove code, entities or automations your change made obsolete, in the same task.
+- **Spool grams left = the ledger** (2.1): start weight − grams the history charges to the spool + corrections. The AMS `remain` is only a hint (it resets when the AMS re-reads a tag). Weighed a spool: `pshare.py spool set S2 --left 510`; a print used other grams than counted (failed, printed air): `pshare.py grams <id> <g>`.
+- **Nozzles (2.2)**: every nozzle has an id (N1..); a print counts to the nozzle on the printer at its start. Installs are recorded only by people: `pshare.py nozzle install N2 [--from ISO]` (mistake: `nozzle undo`). HA's `nozzle_size` is never trusted to switch: it sweeps 0.2/0.4/0.6/0.8 whenever Bambu Studio talks to the printer, so the app only flags a difference that lasted 2 h.
+- **Swap questions (2.3)**: whatever the app decides on its own (an RFID tag bound to a spool, a guess, "which spool?", a spool taken out, a 2 h nozzle difference that only one spare fits) becomes a question the owner answers on the page (under the AMS, `spools.manage`) or from the phone push (option `notify_service`, buttons come back as `mobile_app_notification_action` `PSHARE_<id>_<answer>` over HA's WebSocket). Spools carry a written label (S21) that should match: correcting a binding moves the RFID tag. Claude: `pshare.py swaps` / `swap c12 ok|S21|storage|empty|dismiss` / `swap nz yes|no`; don't answer for the owner unless they said what's on the label.
+- **Projects (2.4)**: plates that belong together. A queue item names one (`--project "<name>"`, or 📁 on the page); its prints join it by themselves when they print (`History._link_projects`, matched by start time), or by hand from a print's ✎ box. Project names are public (viewers see them), unlike a queue item's `session`. A print taken out by hand is stored as `''` so the automatic link leaves it alone; a project nothing points to any more is removed. Up next folds consecutive plates of one project (the folded state is per device); the history folds a project's prints into one row with its own ★.
+- **Up next estimate (2.5, `eta.py`)**: "back to back" chains the estimates from the current end; "realistic" scales slicer estimates by the median actual/estimate of finished queue prints (samples kept in kv `eta_samples`, done items leave the queue after 7 days), adds 22 min plate cooling (PLA below ~35 °C) + the median plate change (gaps ≤ 1 h, last 60 days) after every print, and starts prints only in the local hours (HA's time zone) prints were started in the last 60 days. Auto-start only skips that wait when the printer is idle and the plate already marked clear. `sensor.printer_queue` `total_minutes` is unchanged, `realistic_end` added.
+- **Imports (2.6)**: `tools/import_app` brings another printer app's history photos, failed prints' progress, comments, stars, spools and prices into a fresh install. Prints land as local records (`History.import_local`, token-only `POST /api/admin/import/print`) that join the Bambu Cloud entries by start time; spools and prices are only written when the install has none.
+- **Thumbnails** live in `/config/printer_share/thumbs` (2.6, moved from `/data/thumbs` once), so they survive reinstalling from another repository.
+- Rejected before, don't propose again: uploads between one install's page and another's.
+
+## Release
+
+1. Bump `version` in `printer_share/config.yaml`, run `.\tests\run_tests.ps1`, commit, push to `main`.
+2. Each HA: Settings → Apps → Check for updates → Sir prints-a-lot → Update (Claude: `ha_manage_app` `check_updates`, then `update` the installed slug from `ha_get_app`). Then read the app log (`ha_get_logs` source `supervisor`).
+3. Check the page (login page 200, `/api/me` 401 without a session) and, where a bridge runs, that `bridge/bridge.log` has no poll errors.
+
+## Auth (2.0)
+
+- The Configuration-tab login is the built-in admin (id 0, optional option `admin_name`). Everyone else is in `users`.
+- Roles viewer / queue / operator / admin are presets of the perms `history.annotate`, `queue.edit`, `print`, `history.manage`, `spools.manage`, `control` (reserved for LAN mode) and `users.manage`. Per-user ticks are stored as deltas.
+- Enforced in `server.py` `ROUTE_PERMS` + `queue_op` per op. The page hides controls from `/api/status` → `me`.
+- Sessions: cookie `ps_sid`, 400-day max-age re-sent on use, a device unused for 365 days logs in again. Disable, password reset or log out ends sessions at once.
+- The pshare/bridge token (`/config/printer_share/bridge_token.txt`, LAN only, never through Cloudflare) has fixed perms. Only it may set a queue item's `file`/`session`, and only it may import (`/api/admin/*`).
+
+## Home Assistant pieces this relies on
+
+See `docs/ha-setup.md`: the Bambu Lab integration (signed in to Bambu Cloud), MariaDB, Samba, the helpers `input_boolean.printer_plate_clear`, `input_boolean.printer_auto_start`, `input_button.printer_auto_start_cancel`, the template `sensor.p2s_end_time_stable`, `camera.p2s_shared` (Generic Camera reading this app's go2rtc re-stream `rtsp://127.0.0.1:18556/printer`), an optional smart plug, the automations "3D Printer - Notify print finished or failed" and "3D Printer - Auto-start countdown". Published by the app: `sensor.printer_history`, `sensor.printer_queue`; thumbnails copied to `/config/www/print_history`. Files on HA: `/config/printer_share/` (`filament_prices.json`, `bridge_token.txt`, `thumbs/`, `export/`).
+
+## Later (not now, owners' call)
+
+LAN-only + Developer Mode: the app sends prints itself (FTPS + MQTT; the project's 3MFs are already sliced). It loses Handy, cloud history details and Studio's filament check. PWA with Web Push to replace Handy notifications.

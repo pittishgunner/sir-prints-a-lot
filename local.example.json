@@ -1,0 +1,13 @@
+{
+  "_readme": "Copy to local.json (git-ignored) and fill in this PC's values. Read by tools/pshare/pshare.py, tools/mirror_print_files.ps1, bridge/bridge.py, bridge/install.ps1 and tests/run_tests.ps1.",
+  "ha_host": "192.168.1.20",
+  "public_url": "https://printer.example.com/",
+  "printer_name": "My P2S",
+  "python": "C:\\Path\\To\\python.exe",
+  "file_roots": [
+    "D:\\3D\\print_jobs",
+    "D:\\3D\\models"
+  ],
+  "share_source": "D:\\3D\\models",
+  "notify_cwd": "D:\\3D"
+}

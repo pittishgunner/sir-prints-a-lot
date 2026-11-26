@@ -1,0 +1,633 @@
+"""Printer Share print bridge (Windows tray app).
+
+Turns the "Print" button on the page's queue into a real print, via
+Bambu Studio on this PC (the printer stays in cloud mode; Studio signs the
+command itself). Also tells the Claude session named on a queue item when its
+print is sent, refused, started, finished or failed.
+
+Loop (every few seconds):
+  GET  /api/bridge/next      heartbeat + the next requested print (claimed)
+  run studio_job.ps1         own Studio window: open -> slice -> read send dialog
+  GET  /api/bridge/status    plate clear / printer idle, re-checked before Send
+  run studio_job.ps1 send    press Send; wait for the printer to start
+  POST /api/bridge/report    each step, shown live on the page
+  GET  /api/bridge/events    relayed to sessions with a short headless `claude -p`
+  POST /api/bridge/thumb     a queued file's previews (plate_1.png + top_1.png), when /next lists it in want_thumbs
+
+Files (1.2, every 10 min): POST /api/bridge/files = the .3mf files under
+file_roots (pc_files.py) so the page can re-print history entries and show
+what a queued file is.
+
+Safety: never touches the user's own Studio windows (only processes it
+started); refuses when Studio shows a warning or Send is disabled, when the
+printer name isn't the configured one, when the plate isn't marked clear or the
+printer is busy. "Dry run" (tray menu, on until switched off) does everything
+except pressing Send.
+
+Plate watch: while the plate is marked "needs clearing" and the printer is
+idle, a camera frame is checked (plate_check.py: Haiku compares it with
+frames/ref_empty.jpg) a few seconds after the door closes and every 5 min;
+two empty answers in a row mark the plate clear. It never starts a print.
+
+Auth: the token the app writes to /config/printer_share/bridge_token.txt, read
+over Samba; the app accepts it only from the LAN.
+
+Autostart: scheduled task "Printer Share - print bridge" (install.ps1): at logon
+and every 5 min, base pythonw.exe + this file. A second copy exits at once
+(named mutex), so the 5-minute run only restarts it after a crash. Quit in the
+tray stays quit until the PC restarts. Log: bridge.log here.
+"""
+
+import json
+import logging
+import logging.handlers
+import os
+import platform
+import queue
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+VENV_SITE = os.path.join(HERE, ".venv", "Lib", "site-packages")
+if os.path.isdir(VENV_SITE):  # autostart uses the base pythonw (no console pop-up)
+    import site
+    site.addsitedir(VENV_SITE)
+
+VERSION = "1.4"
+CONFIG_FILE = os.path.join(HERE, "config.json")
+STATE_FILE = os.path.join(HERE, "state.json")
+LOG_FILE = os.path.join(HERE, "bridge.log")
+MUTEX_NAME = "Local\\PrinterShareBridge"
+
+
+def _local() -> dict:
+    """This PC's own values (repo root local.json, git-ignored; see local.example.json)."""
+    try:
+        with open(os.path.join(os.path.dirname(HERE), "local.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+LOCAL = _local()
+HA_HOST = LOCAL.get("ha_host") or ""
+DEFAULTS = {
+    # From local.json unless config.json (same keys) says otherwise.
+    "server": f"http://{HA_HOST}:8766" if HA_HOST else "",
+    "public_url": LOCAL.get("public_url") or "",
+    "token_file": rf"\\{HA_HOST}\config\printer_share\bridge_token.txt" if HA_HOST else "",
+    "studio_exe": r"C:\Program Files\Bambu Studio\bambu-studio.exe",
+    "printer_name": LOCAL.get("printer_name") or "",     # the printer's name in Bambu Studio (a safety check)
+    "powershell": r"C:\Program Files\PowerShell\7\pwsh.exe",
+    "claude_exe": os.path.expanduser(r"~\.local\bin\claude.exe"),
+    "notify_cwd": LOCAL.get("notify_cwd") or os.path.expanduser("~"),   # where the notify `claude -p` runs
+    "notify_model": "haiku",
+    "notify_types": ["sent", "refused", "failed", "started", "finished", "cancelled"],
+    "poll_seconds": 4,
+    "start_timeout_s": 420,
+    "slice_timeout_s": 900,
+    "plate_watch": True,           # mark the plate clear when the camera shows it empty
+    "plate_check_every_s": 300,
+    "plate_check_slow_s": 900,     # after many "not empty" answers in a row
+    "file_roots": LOCAL.get("file_roots") or [],   # folders with .3mf files for re-prints (first root wins)
+    "files_every_s": 600,
+}
+ACTIVE = {"running", "prepare", "pause", "init", "slicing"}
+CREATE_NO_WINDOW = 0x08000000
+
+log = logging.getLogger("bridge")
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+class Bridge:
+    def __init__(self):
+        self.cfg = {**DEFAULTS, **load_json(CONFIG_FILE, {})}
+        st = load_json(STATE_FILE, {})
+        self.dry_run = st.get("dry_run", True)
+        self.paused = st.get("paused", False)
+        self.quit = st.get("quit", False)
+        self.quit_at = st.get("quit_at", 0)
+        self.events_seq = st.get("events_seq")
+        self.status_text = "Starting…"
+        self.state = "starting"          # starting | idle | working | error | paused
+        self.job_title = None
+        self.token = None
+        self.stop = threading.Event()
+        self.notify_q: "queue.Queue[dict]" = queue.Queue()
+        self._sent_recently: dict[str, float] = {}
+        self.on_change = lambda: None
+        self.studio_version = self._studio_version()
+
+    # -------------------------------------------------------- persistence / ui
+    def save_state(self):
+        save_json(STATE_FILE, {"dry_run": self.dry_run, "paused": self.paused, "quit": self.quit,
+                               "quit_at": self.quit_at, "events_seq": self.events_seq})
+
+    def set_status(self, state, text):
+        self.state, self.status_text = state, text
+        self.on_change()
+
+    def _studio_version(self):
+        import winreg
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                root = winreg.OpenKey(hive, r"Software\Microsoft\Windows\CurrentVersion\Uninstall")
+            except OSError:
+                continue
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                try:
+                    k = winreg.OpenKey(root, winreg.EnumKey(root, i))
+                    if winreg.QueryValueEx(k, "DisplayName")[0] == "Bambu Studio":
+                        return winreg.QueryValueEx(k, "DisplayVersion")[0]
+                except OSError:
+                    continue
+        return "?"
+
+    # -------------------------------------------------------- HTTP
+    def _token(self, fresh=False):
+        if fresh or not self.token:
+            with open(self.cfg["token_file"], encoding="utf-8") as f:
+                self.token = f.read().strip()
+        return self.token
+
+    def api(self, method, path, body=None, timeout=20):
+        for attempt in (0, 1):
+            data = json.dumps(body).encode() if body is not None else None
+            req = urllib.request.Request(self.cfg["server"].rstrip("/") + path, data=data, method=method, headers={
+                "X-Bridge-Token": self._token(fresh=attempt == 1),
+                "X-Bridge-Host": platform.node(),
+                "X-Bridge-Version": VERSION,
+                "X-Bridge-Studio": self.studio_version,
+                "Content-Type": "application/json",
+            })
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return json.loads(resp.read() or b"null")
+            except urllib.error.HTTPError as err:
+                if err.code == 403 and attempt == 0:
+                    continue  # token rotated? read it again once
+                raise RuntimeError(f"HTTP {err.code}: {err.read()[:200].decode(errors='replace')}") from None
+
+    def report(self, item, state, message="", details=None):
+        log.info("[%s] %s %s", item.get("title"), state, message)
+        try:
+            self.api("POST", "/api/bridge/report", {"id": item["id"], "state": state, "message": message,
+                                                    "details": details or {}})
+        except Exception as err:  # noqa: BLE001
+            log.warning("Report failed: %s", err)
+
+    # -------------------------------------------------------- Studio driver
+    def studio(self, action, timeout, **kw):
+        """Runs studio_job.ps1; yields progress steps via callback, returns the final object."""
+        args = [self.cfg["powershell"] if os.path.exists(self.cfg["powershell"]) else "powershell",
+                "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", os.path.join(HERE, "studio_job.ps1"), "-Action", action,
+                "-StudioExe", self.cfg["studio_exe"], "-TimeoutSlice", str(self.cfg["slice_timeout_s"])]
+        if "file" in kw:
+            args += ["-File", kw["file"]]
+        if "pid" in kw:
+            args += ["-ProcessId", str(kw["pid"])]
+        on_step = kw.get("on_step") or (lambda s: None)
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
+        final, deadline = None, time.time() + timeout
+        timer = threading.Timer(timeout, proc.kill)
+        timer.start()
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if "step" in obj and "ok" not in obj:
+                    on_step(obj["step"])
+                else:
+                    final = obj
+            proc.wait(timeout=max(1, deadline - time.time()))
+        finally:
+            timer.cancel()
+        if final is None:
+            err = (proc.stderr.read() or "").strip()[-400:]
+            return {"ok": False, "error": f"Studio driver gave no result ({action}). {err}"}
+        return final
+
+    def close_studio(self, pid):
+        if pid:
+            self.studio("close", 60, pid=pid)
+
+    # -------------------------------------------------------- one print
+    def run_job(self, item):
+        title = item.get("title") or "?"
+        self.job_title = title
+        self.set_status("working", f"Printing request: {title}")
+        pid = None
+        keep_open = False
+        try:
+            path = item.get("file") or ""
+            if not os.path.isfile(path):
+                # Only the name: the message shows on the page, folders can be private.
+                return self.report(item, "refused", f"File not found on the PC: {os.path.basename(path) or '(none)'}")
+            self.report(item, "opening", "Opening it in Bambu Studio")
+            res = self.studio("prepare", self.cfg["slice_timeout_s"] + 400, file=path,
+                              on_step=lambda s: self.report(item, s, {"slicing": "Slicing", "ready": "Opening the send dialog"}.get(s, s)))
+            pid = res.get("pid")
+            if not res.get("ok"):
+                return self.report(item, "failed", res.get("error") or "Studio driver failed")
+            d = res.get("details") or {}
+            details = {"time": d.get("time"), "grams": d.get("grams"), "printer": d.get("printer"),
+                       "warnings": d.get("warnings") or [], "send_enabled": d.get("send_enabled")}
+            summary = " · ".join(x for x in (d.get("time"), d.get("grams")) if x)
+            if (d.get("printer") or "") != self.cfg["printer_name"]:
+                return self.report(item, "refused", f"Studio picked printer '{d.get('printer')}', not '{self.cfg['printer_name']}'.", details)
+            if not d.get("send_enabled"):
+                why = " / ".join(details["warnings"]) or "Studio's Send button is disabled."
+                return self.report(item, "refused", f"Studio won't send it: {why}", details)
+            if details["warnings"]:
+                return self.report(item, "refused", "Studio shows a warning: " + " / ".join(details["warnings"]), details)
+            st = self.api("GET", "/api/bridge/status")
+            if st.get("blockers"):
+                return self.report(item, "refused", "Not sent: " + ", ".join(st["blockers"]) + ".", details)
+            if self.dry_run:
+                return self.report(item, "refused", f"Dry run: checked everything ({summary}, printer {d.get('printer')}), Send not pressed.", details)
+
+            self.report(item, "sending", f"Sending ({summary})", details)
+            res = self.studio("send", 400, pid=pid)
+            if not res.get("ok"):
+                keep_open = True
+                return self.report(item, "failed", (res.get("error") or "Send failed") + " The Studio window is left open.", details)
+            # Wait for the printer to pick it up.
+            deadline = time.time() + self.cfg["start_timeout_s"]
+            while time.time() < deadline:
+                st = self.api("GET", "/api/bridge/status")
+                if st.get("print_status") in ACTIVE:
+                    self.report(item, "sent", f"Sent; the printer is {st.get('print_status')} ({summary}).", details)
+                    time.sleep(20)  # let Studio finish its own bookkeeping
+                    return
+                time.sleep(5)
+            keep_open = True
+            self.report(item, "failed", f"Sent, but the printer hasn't started within {self.cfg['start_timeout_s'] // 60} min. "
+                                        "Check the printer and the Studio window (left open).", details)
+        except Exception as err:  # noqa: BLE001
+            log.exception("Job failed")
+            self.report(item, "failed", f"Bridge error: {err}")
+        finally:
+            if pid and not keep_open:
+                self.close_studio(pid)
+            self.job_title = None
+
+    # -------------------------------------------------------- notifications
+    def queue_events(self, seq):
+        if self.events_seq is None:       # first run: don't replay history
+            self.events_seq = seq
+            self.save_state()
+            return
+        if seq <= self.events_seq:
+            return
+        data = self.api("GET", f"/api/bridge/events?after={self.events_seq}")
+        for ev in data.get("events", []):
+            if not ev.get("session") or ev.get("type") not in self.cfg["notify_types"]:
+                continue
+            # "started" right after the bridge's own "sent" says nothing new.
+            if ev.get("type") == "started" and self._sent_recently.get(ev.get("item"), 0) > time.time() - 900:
+                continue
+            if ev.get("type") == "sent":
+                self._sent_recently[ev.get("item")] = time.time()
+            self.notify_q.put(ev)
+        self.events_seq = data.get("seq", seq)
+        self.save_state()
+
+    def notifier(self):
+        while not self.stop.is_set():
+            try:
+                ev = self.notify_q.get(timeout=1)
+            except queue.Empty:
+                continue
+            if ev.get("_retry_at", 0) > time.time():
+                self.notify_q.put(ev)
+                self.stop.wait(5)
+                continue
+            text = (f"[Printer Share print bridge] Queue item '{ev.get('title')}' ({ev.get('item')}): {ev.get('type').upper()}. "
+                    f"{ev.get('message') or ''} (at {ev.get('at')}). Queue and comments: tools/pshare/pshare.py queue / prints.")
+            prompt = (f'Deliver one message with the SendMessage tool to the session named "{ev["session"]}" '
+                      f"(call ListAgents first if the name does not resolve). The message text is exactly:\n{text}\n"
+                      "Do nothing else. Afterwards reply DONE, or NOT FOUND if no such session exists.")
+            try:
+                out = subprocess.run([self.cfg["claude_exe"], "-p", "--model", self.cfg["notify_model"],
+                                      "--permission-mode", "dontAsk", "--allowedTools", "SendMessage ListAgents ToolSearch",
+                                      "--no-session-persistence", prompt],
+                                     cwd=self.cfg["notify_cwd"], capture_output=True, text=True, timeout=240,
+                                     encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
+                answer = (out.stdout or out.stderr or "").strip()
+                log.info("Notified '%s' about %s %s: %s", ev["session"], ev.get("title"), ev.get("type"), answer[-200:])
+                ok = answer.endswith("DONE") or "NOT FOUND" in answer
+            except (OSError, subprocess.SubprocessError) as err:
+                log.warning("Notify failed: %s", err)
+                ok = False
+            if not ok:
+                # e.g. the Claude usage limit: try again later (up to ~6 h).
+                tries = ev.get("_tries", 0) + 1
+                if tries <= 12:
+                    ev.update(_tries=tries, _retry_at=time.time() + 1800)
+                    log.info("Will retry that notification in 30 min (attempt %d)", tries + 1)
+                    self.notify_q.put(ev)
+
+    # -------------------------------------------------------- plate watch
+    def frame(self, path):
+        req = urllib.request.Request(self.cfg["server"].rstrip("/") + "/api/bridge/frame",
+                                     headers={"X-Bridge-Token": self._token()})
+        with urllib.request.urlopen(req, timeout=30) as resp, open(path, "wb") as f:
+            f.write(resp.read())
+
+    def plate_watcher(self):
+        import plate_check
+        frames = os.path.join(HERE, "frames")
+        os.makedirs(frames, exist_ok=True)
+        last_door, next_check, misses = None, 0.0, 0
+        last_plate, auto_cleared_at = None, 0.0
+        while not self.stop.is_set():
+            self.stop.wait(5)
+            if self.paused or not self.cfg["plate_watch"] or self.job_title:
+                continue
+            try:
+                st = self.api("GET", "/api/bridge/status")
+            except Exception:  # noqa: BLE001
+                continue
+            plate = st.get("plate_clear")
+            if (last_plate == "off" and plate == "on" and time.time() - auto_cleared_at > 60
+                    and st.get("print_status") not in ACTIVE):
+                self._learn_reference(plate_check, frames)   # the user cleared it by hand
+            last_plate = plate
+            need = plate == "off" and st.get("print_status") not in ACTIVE and st.get("online") == "on"
+            door = st.get("door")
+            if not need:
+                last_door, misses, next_check = door, 0, 0.0
+                continue
+            now = time.time()
+            if last_door == "on" and door == "off":
+                next_check = now + 8          # door just closed: look shortly
+            last_door = door
+            if now < next_check:
+                continue
+            results = []
+            for n in range(2):                # two frames, both must say empty
+                path = os.path.join(frames, "current.jpg")
+                try:
+                    self.frame(path)
+                except Exception as err:  # noqa: BLE001
+                    log.info("Plate check: no camera frame (%s)", err)
+                    results = []
+                    break
+                res = plate_check.check(path, self.cfg["claude_exe"], self.cfg["notify_model"])
+                keep = os.path.join(frames, f"check_{time.strftime('%Y%m%d_%H%M%S')}_{'empty' if res['empty'] else 'not'}.jpg")
+                os.replace(path, keep)
+                results.append(res)
+                if not res["empty"]:
+                    break
+                if n == 0:
+                    self.stop.wait(6)
+            self._prune_frames(frames)
+            if len(results) == 2 and all(r["empty"] for r in results):
+                log.info("Plate check: empty (%s), marking the plate clear", results[-1]["reason"])
+                try:
+                    self.api("POST", "/api/bridge/plate", {"clear": True, "reason": results[-1]["reason"]})
+                    auto_cleared_at = time.time()
+                except Exception as err:  # noqa: BLE001
+                    log.warning("Marking the plate clear failed: %s", err)
+                misses = 0
+            else:
+                misses += 1
+                if results:
+                    log.info("Plate check: not empty (%s)", results[-1]["reason"])
+            next_check = time.time() + (self.cfg["plate_check_slow_s"] if misses >= 6 else self.cfg["plate_check_every_s"])
+
+    def _learn_reference(self, plate_check, frames):
+        """The user marked the plate clear: if the camera frame is nearly
+        clean (bed at a new height), keep it as another empty reference. A
+        frame with something clearly on it is never learned."""
+        self.stop.wait(8)
+        path = os.path.join(frames, "manual_clear.jpg")
+        try:
+            self.frame(path)
+            score = plate_check.local_score(path)
+        except Exception as err:  # noqa: BLE001
+            log.info("Learning skipped: %s", err)
+            return
+        if plate_check.EMPTY_MAX < score < plate_check.NOT_EMPTY_MIN:
+            log.info("Plate cleared by hand; learned a new empty reference (score %d): %s", score,
+                     os.path.basename(plate_check.add_reference(path)))
+        else:
+            log.info("Plate cleared by hand; frame score %d, %s", score,
+                     "already known" if score <= plate_check.EMPTY_MAX else "not learned (something may be on it)")
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _prune_frames(folder, keep=40):
+        shots = sorted(f for f in os.listdir(folder) if f.startswith("check_"))
+        for f in shots[:-keep]:
+            try:
+                os.remove(os.path.join(folder, f))
+            except OSError:
+                pass
+
+    # -------------------------------------------------------- .3mf files and previews
+    def files_loop(self):
+        """Send the list of .3mf files on this PC every files_every_s."""
+        import pc_files
+        while not self.stop.is_set():
+            if not self.paused:
+                try:
+                    files = pc_files.scan(self.cfg["file_roots"])
+                    res = self.api("POST", "/api/bridge/files", {"files": files}, timeout=60)
+                    log.info("File list sent: %s .3mf files", res.get("files"))
+                except Exception as err:  # noqa: BLE001
+                    log.warning("Sending the file list failed: %s", err)
+                    self.stop.wait(60)
+                    continue
+            self.stop.wait(self.cfg["files_every_s"])
+
+    def send_previews(self, paths):
+        import pc_files
+        for path in paths[:3]:
+            try:
+                body = {"path": path, "png": pc_files.preview(path)}
+                try:
+                    body["top"] = pc_files.top_view(path)     # None: the file has no top view
+                except Exception:  # noqa: BLE001
+                    body["top"] = None
+            except Exception as err:  # noqa: BLE001
+                body = {"path": path, "error": str(err)[:200]}
+            try:
+                self.api("POST", "/api/bridge/thumb", body, timeout=30)
+                log.info("Preview for %s: %s", os.path.basename(path), body.get("error") or "sent")
+            except Exception as err:  # noqa: BLE001
+                log.warning("Sending the preview for %s failed: %s", os.path.basename(path), err)
+
+    # -------------------------------------------------------- main loop
+    def loop(self):
+        while not self.stop.is_set():
+            if self.paused:
+                self.set_status("paused", "Paused (the page shows the bridge offline)")
+                self.stop.wait(3)
+                continue
+            try:
+                res = self.api("GET", "/api/bridge/next")
+                if res.get("events_seq") is not None:
+                    self.queue_events(res["events_seq"])
+                if res.get("want_thumbs"):
+                    self.send_previews(res["want_thumbs"])
+                if res.get("job"):
+                    self.run_job(res["job"])
+                    continue
+                st = res.get("status") or {}
+                self.set_status("idle", f"Online{' · DRY RUN' if self.dry_run else ''} · printer {st.get('print_status') or '?'}"
+                                        f" · plate {'clear' if st.get('plate_clear') == 'on' else 'not clear'}")
+            except Exception as err:  # noqa: BLE001
+                log.warning("Poll failed: %s", err)
+                self.set_status("error", f"Can't reach Printer Share: {err}"[:120])
+                self.stop.wait(20)
+                continue
+            self.stop.wait(self.cfg["poll_seconds"])
+
+
+# ------------------------------------------------------------ tray
+
+COLORS = {"starting": (150, 150, 150), "idle": (0, 174, 66), "working": (76, 157, 255),
+          "error": (255, 91, 91), "paused": (110, 110, 110)}
+
+
+def icon_image(color, dry):
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((4, 4, 60, 60), radius=14, fill=(32, 33, 37, 255))
+    d.rectangle((18, 16, 46, 30), outline=color, width=5)      # printer head
+    d.line((32, 30, 32, 40), fill=color, width=5)
+    d.line((14, 48, 50, 48), fill=color, width=6)               # bed
+    if dry:
+        d.ellipse((42, 2, 62, 22), fill=(255, 176, 32, 255))     # amber dot = dry run
+    return img
+
+
+def single_instance() -> bool:
+    """A named mutex: False when another bridge already runs. (A localhost
+    port lock failed silently at logon on 2026-11-17, probably a port Windows
+    reserved at boot.)"""
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    handle = k32.CreateMutexW(None, False, MUTEX_NAME)
+    if not handle:
+        return True   # can't tell; better run than not
+    if k32.GetLastError() == 183:   # ERROR_ALREADY_EXISTS
+        return False
+    globals()["_MUTEX"] = handle    # keep it for the process lifetime
+    return True
+
+
+def main():
+    if not single_instance():
+        return                      # the 5-minute watchdog run: already running
+    handler = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+    logging.basicConfig(level=logging.INFO, handlers=[handler], format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        run()
+    except Exception:  # noqa: BLE001
+        log.exception("Print bridge crashed")
+        raise
+
+
+def booted_at() -> float:
+    import ctypes
+    ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_ulonglong
+    return time.time() - ctypes.windll.kernel32.GetTickCount64() / 1000
+
+
+def run():
+    b = Bridge()
+    if not b.cfg["server"] or not b.cfg["token_file"]:
+        log.error("No Home Assistant address: set ha_host in local.json (repo root, see local.example.json) "
+                  "or server + token_file in bridge/config.json")
+        return
+    if b.quit:
+        if b.quit_at > booted_at():
+            return                  # quit from the tray: stays quit until the next restart
+        b.quit = False
+        b.save_state()
+    log.info("Print bridge %s starting (dry run %s, Studio %s)", VERSION, b.dry_run, b.studio_version)
+    threading.Thread(target=b.loop, daemon=True).start()
+    threading.Thread(target=b.notifier, daemon=True).start()
+    sys.path.insert(0, HERE)
+    threading.Thread(target=b.plate_watcher, daemon=True).start()
+    threading.Thread(target=b.files_loop, daemon=True).start()
+
+    import pystray
+    from pystray import Menu, MenuItem as Item
+
+    def toggle_dry(icon, _):
+        b.dry_run = not b.dry_run
+        b.save_state()
+        log.info("Dry run %s", b.dry_run)
+        refresh()
+
+    def toggle_pause(icon, _):
+        b.paused = not b.paused
+        b.save_state()
+        refresh()
+
+    def quit_app(icon, _):
+        b.quit, b.quit_at = True, time.time()   # the watchdog won't restart it until the next restart
+        b.save_state()
+        log.info("Quit from the tray")
+        b.stop.set()
+        icon.stop()
+
+    icon = pystray.Icon("PrinterShareBridge", icon_image(COLORS["starting"], b.dry_run), "Printer Share print bridge",
+                        Menu(Item(lambda _: b.status_text, None, enabled=False),
+                             Item(lambda _: f"Working on: {b.job_title}" if b.job_title else "No print in progress", None, enabled=False),
+                             Menu.SEPARATOR,
+                             Item("Dry run (don't press Send)", toggle_dry, checked=lambda _: b.dry_run),
+                             Item("Pause bridge", toggle_pause, checked=lambda _: b.paused),
+                             Menu.SEPARATOR,
+                             Item("Open Printer Share", lambda *_: webbrowser.open(b.cfg["public_url"])),
+                             Item("Open log", lambda *_: os.startfile(LOG_FILE)),
+                             Item("Quit", quit_app)))
+
+    def refresh():
+        icon.icon = icon_image(COLORS.get(b.state, COLORS["starting"]), b.dry_run)
+        icon.title = ("Print bridge: " + b.status_text)[:120]
+        try:
+            icon.update_menu()
+        except Exception:  # noqa: BLE001
+            pass
+
+    b.on_change = refresh
+    icon.run()
+
+
+if __name__ == "__main__":
+    main()

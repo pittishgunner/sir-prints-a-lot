@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#111214">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" href="/pwa/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Sir prints-a-lot">
+<title>Account · Sir prints-a-lot</title>
+<link rel="stylesheet" href="./account.css">
+<script type="module" src="./account.js"></script>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a href="/" class="back" title="Back to the printer">← Printer</a>
+    <h1>Account</h1>
+    <a href="/logout" class="out">Log out</a>
+  </header>
+
+  <section class="card" id="me-card">
+    <div class="me"><div class="avatar" id="me-av">?</div><div><h2 id="me-name">…</h2><small id="me-sub"></small></div></div>
+    <ul class="can" id="me-can"></ul>
+    <p class="hint" id="me-builtin" hidden>You're the built-in admin: this login lives in the app's Configuration tab in Home Assistant, so its password is changed there.</p>
+  </section>
+
+  <section class="card" id="pw-card" hidden>
+    <h3>Password</h3>
+    <form id="pw-form" autocomplete="on">
+      <input type="text" name="username" id="pw-user" autocomplete="username" hidden>
+      <label>Current password<input type="password" id="pw-cur" autocomplete="current-password" required></label>
+      <label>New password<input type="password" id="pw-new" autocomplete="new-password" required></label>
+      <label>New password again<input type="password" id="pw-new2" autocomplete="new-password" required></label>
+      <div class="row"><span class="msg" id="pw-msg"></span><button class="btn" type="submit">Change password</button></div>
+      <p class="hint">Your other devices are logged out when the password changes; this one stays logged in.</p>
+    </form>
+  </section>
+
+  <section class="card">
+    <h3>Your devices <button class="btn ghost" type="button" id="dev-others" hidden>Log out the others</button></h3>
+    <div class="list" id="dev-list"></div>
+    <p class="hint">You stay logged in on each device as long as you use it at least once a year.</p>
+  </section>
+
+  <section class="card" id="users-card" hidden>
+    <h3>People <button class="btn" type="button" id="u-add-btn">+ Add person</button></h3>
+    <div id="u-add" class="editor" hidden></div>
+    <div id="u-new" class="newpw" hidden></div>
+    <div class="list" id="u-list"></div>
+    <details class="roles"><summary>What the roles can do</summary><div id="u-roles"></div></details>
+  </section>
+
+  <section class="card" id="audit-card" hidden>
+    <h3>Activity <em id="audit-note"></em></h3>
+    <div class="audit" id="audit"></div>
+  </section>
+
+  <div class="foot" id="foot"></div>
+</div>
+</body>
+</html>

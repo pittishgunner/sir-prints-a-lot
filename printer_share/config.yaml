@@ -1,0 +1,71 @@
+name: Sir prints-a-lot
+version: "2.6.0"
+slug: printer_share
+description: >-
+  The 3D printer's camera, status, history and queue for family and friends
+  without a Home Assistant account. The username/password here are the
+  built-in admin; add everyone else on the page under Account.
+arch:
+  - amd64
+init: false
+startup: application
+boot: auto
+homeassistant_api: true
+# Data in HA's MariaDB app: the Supervisor hands out its `service` login
+# (GET http://supervisor/services/mysql, needs hassio_api), used only to
+# create this app's own database + user (db.py).
+hassio_api: true
+services:
+  - mysql:need
+# Host network: the app's go2rtc re-streams the printer camera on the host
+# loopback (rtsp://127.0.0.1:18556/printer) for HA's Generic Camera, so the
+# printer serves a single connection.
+host_network: true
+# Read: the Bambu Lab integration's cloud token (.storage/core.config_entries).
+# Write: history thumbnails to www/print_history for Home Assistant dashboards.
+map:
+  - type: homeassistant_config
+    read_only: false
+  # Read-only: print files mirrored from the PC into /share/printer_files.
+  - type: share
+    read_only: true
+ports:
+  8766/tcp: 8766
+ports_description:
+  8766/tcp: Sir prints-a-lot web page
+options:
+  username: admin
+  password: ""
+  printer_ip: ""
+  access_code: ""
+  entity_prefix: ""
+  cloud_history: true
+  filament_price_per_kg: 20
+  currency: "€"
+schema:
+  username: str
+  password: password
+  printer_ip: str
+  access_code: password
+  entity_prefix: str
+  cloud_history: bool
+  filament_price_per_kg: float
+  currency: str
+  # Optional: the page's name (tab, login page, home-screen app), default "Sir prints-a-lot".
+  site_name: str?
+  # Optional: the built-in admin's name on the page ("by …"), default "Admin".
+  admin_name: str?
+  # Optional (2.3): phone pushes for spool/nozzle swap questions, e.g.
+  # mobile_app_my_phone (the notify service without "notify."), and the
+  # page's public address their "Other…" button opens (none: no button).
+  notify_service: str?
+  public_url: str?
+  # Optional: Home Assistant entities when yours have other ids (defaults in docs/ha-setup.md).
+  # A smart plug is optional: without it there is no power or energy.
+  power_entity: str?
+  energy_entity: str?
+  photo_camera: str?
+  end_time_entity: str?
+  plate_entity: str?
+  autostart_entity: str?
+  autostart_cancel_entity: str?

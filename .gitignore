@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+# local only
+backups/
+bridge/.venv/
+bridge/frames/
+bridge/bridge.log*
+bridge/state.json
+tests/.scratch/
+.deployed
+# this PC's own values (see local.example.json)
+local.json
+bridge/config.json
+CLAUDE.local.md
+tools/import_app/export*/

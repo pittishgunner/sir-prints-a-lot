@@ -1,0 +1,238 @@
+# Home Assistant setup for Sir prints-a-lot
+
+Everything the app expects next to it on a Home Assistant OS install, copied from
+a working setup. `PREFIX` below = the Bambu Lab entities' prefix, e.g.
+`p2s_01p00a123456789` (the app option `entity_prefix`; look at any
+`sensor.<prefix>_print_status`). `NOTIFY` = your phone's notify action without
+`notify.`, e.g. `mobile_app_my_phone`.
+
+## 1. Apps and integrations
+
+| What | Where | Why |
+|---|---|---|
+| **HACS**, then **Bambu Lab** (greghesp/ha-bambulab) | Settings → Devices & services | Printer entities. Sign in with the **Bambu Cloud** account (not LAN-only): the app reads that login for the print history. |
+| **MariaDB** app | Settings → Apps → App store | The app's data. Defaults are fine; the app makes its own database and user. |
+| **Samba share** app | App store | The PC tools (pshare, bridge, import) read the token and copy files over it. |
+| Home Assistant **Companion app** on the phone | phone | Push notifications (optional). |
+| Cloudflared app | (optional) | A public address for the page. |
+
+## 2. Install the app
+
+1. Settings → Apps → App store → ⋮ → **Repositories** → add the GitHub URL of this repository.
+2. Install **Sir prints-a-lot**, then fill the **Configuration** tab:
+   `username`/`password` (the built-in admin), `printer_ip`, `access_code` (printer
+   screen → Settings → LAN-only mode / access code), `entity_prefix`, `currency`,
+   `filament_price_per_kg`; optional `site_name`, `admin_name`, `notify_service`,
+   `public_url`.
+3. Start it; the page is on port 8766. Updates show up in HA when the version in
+   `printer_share/config.yaml` goes up.
+
+## 3. Helpers
+
+Settings → Devices & services → Helpers → Create helper:
+
+| Type | Name → entity id | Used for |
+|---|---|---|
+| Toggle | Printer plate clear → `input_boolean.printer_plate_clear` | "plate cleared" button, queue, auto-start |
+| Toggle | Printer auto start → `input_boolean.printer_auto_start` | auto-start switch (needs the print bridge) |
+| Button | Printer auto start cancel → `input_button.printer_auto_start_cancel` | Cancel from the phone |
+| Template → Sensor | P2S End time stable → `sensor.p2s_end_time_stable` | end time on the page and in the estimate |
+
+Template sensor: device class **Timestamp**. State template:
+
+```jinja
+{% set r = states.sensor.PREFIX_remaining_time %}{% set h = r.state | float(0) %}{% if is_state('sensor.PREFIX_print_status', 'pause') %}{{ (now() + timedelta(hours=h)).replace(second=0, microsecond=0).isoformat() }}{% else %}{{ (r.last_changed + timedelta(hours=h)).replace(second=0, microsecond=0).isoformat() }}{% endif %}
+```
+
+Availability template (under Advanced options):
+
+```jinja
+{{ states('sensor.PREFIX_print_status') in ['running', 'pause'] and has_value('sensor.PREFIX_remaining_time') }}
+```
+
+Other entity ids? Set the matching app options (`plate_entity`, `end_time_entity`, ...).
+
+## 4. Camera for dashboards
+
+The app is the only thing that connects to the printer camera and re-streams it
+on the host. For HA dashboards add **Generic Camera** with stream source
+`rtsp://127.0.0.1:18556/printer` (no still image URL), named so its entity is
+`camera.p2s_shared` (else set the option `photo_camera`). The app also takes the
+result photo of every print from it.
+
+## 5. Smart plug (optional)
+
+A plug with power and energy readings gives the page's power line and the kWh per
+print. Defaults `sensor.3d_printer_plug_power` / `sensor.3d_printer_plug_energy`,
+or set `power_entity` / `energy_entity`. Without one those stay empty.
+
+## 6. Automations (optional, phone)
+
+Settings → Automations → Create → ⋮ → Edit in YAML, paste, replace `PREFIX` and `NOTIFY`.
+
+**3D Printer - Notify print finished or failed**: finished/failed/HMS/pause pushes;
+finished or failed turn the plate helper off, the push's "Plate cleared" button or a
+new print turns it on again.
+
+```yaml
+alias: 3D Printer - Notify print finished or failed
+mode: parallel
+max: 10
+triggers:
+  - trigger: state
+    entity_id: sensor.PREFIX_print_status
+    to: finish
+    not_from: [unavailable, unknown, offline]
+    id: finished
+  - trigger: state
+    entity_id: sensor.PREFIX_print_status
+    to: failed
+    not_from: [unavailable, unknown, offline]
+    id: failed
+  - trigger: state
+    entity_id: binary_sensor.PREFIX_hms_errors
+    to: "on"
+    not_from: [unavailable, unknown]
+    id: hms
+  - trigger: state
+    entity_id: sensor.PREFIX_print_status
+    to: pause
+    not_from: [unavailable, unknown, offline]
+    id: paused
+  - trigger: event
+    event_type: mobile_app_notification_action
+    event_data: {action: PRINTER_PLATE_CLEARED}
+    id: plate_cleared
+  - trigger: state
+    entity_id: sensor.PREFIX_print_status
+    to: [prepare, running]
+    from: [finish, failed, idle]
+    id: print_started
+actions:
+  - choose:
+      - conditions: [{condition: trigger, id: finished}]
+        sequence:
+          - action: input_boolean.turn_off
+            target: {entity_id: input_boolean.printer_plate_clear}
+          - action: notify.NOTIFY
+            data:
+              title: ✅ Print finished
+              message: >-
+                {{ states('sensor.PREFIX_task_name') }} is done ({{ states('sensor.PREFIX_print_weight') }} g).{% set n = state_attr('sensor.printer_queue', 'next') %}{{ ' Clear the plate, next up: ' ~ n ~ '.' if n else ' Clear the plate when you can.' }}
+              data:
+                tag: bambu_print
+                group: bambu
+                actions: [{action: PRINTER_PLATE_CLEARED, title: Plate cleared}]
+      - conditions: [{condition: trigger, id: failed}]
+        sequence:
+          - action: input_boolean.turn_off
+            target: {entity_id: input_boolean.printer_plate_clear}
+          - action: notify.NOTIFY
+            data:
+              title: ❌ Print failed
+              message: >-
+                {{ states('sensor.PREFIX_task_name') }} failed at layer {{ states('sensor.PREFIX_current_layer') }}/{{ states('sensor.PREFIX_total_layer_count') }} ({{ states('sensor.PREFIX_print_progress') }}%). Stage: {{ states('sensor.PREFIX_current_stage') }}.{% set n = state_attr('sensor.printer_queue', 'next') %}{{ ' Clear the plate, next up: ' ~ n ~ '.' if n else ' Clear the plate when you can.' }}
+              data:
+                tag: bambu_print
+                group: bambu
+                push: {interruption-level: time-sensitive}
+                actions: [{action: PRINTER_PLATE_CLEARED, title: Plate cleared}]
+      - conditions: [{condition: trigger, id: hms}]
+        sequence:
+          - delay: {seconds: 5}
+          - variables:
+              hms_count: "{{ state_attr('binary_sensor.PREFIX_hms_errors', 'Count') | int(0) }}"
+              hms_error: "{{ state_attr('binary_sensor.PREFIX_hms_errors', '1-Error') or 'Printer reported an error' }}"
+              hms_code: "{{ state_attr('binary_sensor.PREFIX_hms_errors', '1-Code') or '' }}"
+              hms_wiki: "{{ state_attr('binary_sensor.PREFIX_hms_errors', '1-Wiki') or '' }}"
+          - action: notify.NOTIFY
+            data:
+              title: "{{ '⏸️ Print paused' if is_state('sensor.PREFIX_print_status', 'pause') else '⚠️ Printer warning' }}"
+              message: >-
+                {{ hms_error }}{{ ' (+' ~ (hms_count - 1) ~ ' more)' if hms_count > 1 else '' }} — {{ states('sensor.PREFIX_task_name') }}, layer {{ states('sensor.PREFIX_current_layer') }}/{{ states('sensor.PREFIX_total_layer_count') }}.{{ ' [' ~ hms_code ~ ']' if hms_code else '' }}
+              data:
+                tag: bambu_alert
+                group: bambu
+                url: "{{ hms_wiki }}"
+                push: {interruption-level: time-sensitive}
+      - conditions: [{condition: trigger, id: paused}]
+        sequence:
+          - delay: {seconds: 5}
+          - if:
+              - condition: state
+                entity_id: binary_sensor.PREFIX_hms_errors
+                state: "off"
+              - condition: not
+                conditions:
+                  - condition: state
+                    entity_id: sensor.PREFIX_current_stage
+                    state: paused_user
+            then:
+              - action: notify.NOTIFY
+                data:
+                  title: ⏸️ Print paused
+                  message: >-
+                    {{ states('sensor.PREFIX_task_name') }} paused at layer {{ states('sensor.PREFIX_current_layer') }}/{{ states('sensor.PREFIX_total_layer_count') }}. Reason: {{ states('sensor.PREFIX_current_stage') | replace('_', ' ') }}.
+                  data:
+                    tag: bambu_alert
+                    group: bambu
+                    push: {interruption-level: time-sensitive}
+      - conditions: [{condition: trigger, id: [plate_cleared, print_started]}]
+        sequence:
+          - action: input_boolean.turn_on
+            target: {entity_id: input_boolean.printer_plate_clear}
+```
+
+**3D Printer - Auto-start countdown** (only with the print bridge): the app fires
+`printer_share_autostart` events; this turns them into a push with a Cancel button.
+
+```yaml
+alias: 3D Printer - Auto-start countdown
+mode: parallel
+max: 10
+triggers:
+  - {trigger: event, event_type: printer_share_autostart, event_data: {phase: countdown}, id: countdown}
+  - {trigger: event, event_type: printer_share_autostart, event_data: {phase: cancelled}, id: cancelled}
+  - {trigger: event, event_type: printer_share_autostart, event_data: {phase: sent}, id: sent}
+  - {trigger: event, event_type: mobile_app_notification_action, event_data: {action: PRINTER_AUTOSTART_CANCEL}, id: cancel_tapped}
+actions:
+  - choose:
+      - conditions: [{condition: trigger, id: countdown}]
+        sequence:
+          - action: notify.NOTIFY
+            data:
+              title: "⏵ Auto-start in {{ trigger.event.data.seconds }} s"
+              message: "{{ trigger.event.data.title }} starts by itself (plate clear, printer idle). Tap Cancel to stop it."
+              data:
+                tag: bambu_autostart
+                group: bambu
+                push: {interruption-level: time-sensitive}
+                actions: [{action: PRINTER_AUTOSTART_CANCEL, title: Cancel, destructive: true}]
+      - conditions: [{condition: trigger, id: cancelled}]
+        sequence:
+          - action: notify.NOTIFY
+            data:
+              title: Auto-start cancelled
+              message: >-
+                {{ trigger.event.data.title }} stays first in the queue{{ ' (' ~ trigger.event.data.reason ~ ')' if trigger.event.data.reason is defined and trigger.event.data.reason else '' }}.
+              data: {tag: bambu_autostart, group: bambu}
+      - conditions: [{condition: trigger, id: sent}]
+        sequence:
+          - action: notify.NOTIFY
+            data:
+              title: "⏵ Auto-start: sending"
+              message: "{{ trigger.event.data.title }} is being sent to the printer by the PC."
+              data: {tag: bambu_autostart, group: bambu}
+      - conditions: [{condition: trigger, id: cancel_tapped}]
+        sequence:
+          - action: input_button.press
+            target: {entity_id: input_button.printer_auto_start_cancel}
+```
+
+## 7. On the PC (optional)
+
+Clone this repository, copy `local.example.json` to `local.json` and fill it in.
+Then `tools/pshare/pshare.py` (comments, queue, spools from a Claude session),
+`bridge/install.ps1` (▶ prints through Bambu Studio) and
+`tools/mirror_print_files.ps1` (shared print files) work for your Home Assistant.
+Moving from another printer app: `tools/import_app/import_app.py`.

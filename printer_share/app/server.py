@@ -1,0 +1,1827 @@
+r"""Sir prints-a-lot (code name Printer Share): a password-protected page for one 3D printer, for family and friends.
+
+Who: users and roles live in MariaDB (auth.py); the Configuration tab's login is
+the built-in admin. /account is everyone's own page (password, devices) and,
+for admins, user management + the activity log. What a user may change is
+checked per route (ROUTE_PERMS, queue_op per op); seeing everything below is
+the base every logged-in user has. Sessions slide (stay logged in while used).
+
+What a logged-in user can reach:
+  /                 the page itself
+  /account          own account; users + activity for admins (/api/account, /api/users)
+  /api/me           who am I, what may I do (also in /api/status as "me")
+  /api/status       a fixed list of printer fields read from Home Assistant
+  /api/cover        the current print's cover image
+  /api/history      print history and statistics (see history.py)
+  /api/filament     filament stock, spending and usage per product (Filament drawer)
+  POST /api/note    set/clear the comment on a past print (see stores.py)
+  POST /api/run     delete/restore a past run (hidden from the list, costs kept)
+  /api/queue        "Up next" list (GET; POST changes it), see stores.py
+  POST /api/plate   mark the build plate cleared / not cleared (HA helper)
+  POST /api/autostart  auto-start switch on/off, cancel a countdown (see autostart_* below)
+  /api/bridge/...   the print bridge on the PC (token, LAN only), see bridge_* below
+  POST /api/fav     star / unstar a past print
+  /api/projects     projects (2.4: plates that belong together) with their prints and queue items
+  POST /api/project put a past print in a project / take it out, star or rename a project
+                    (a queue item's project: /api/queue add/edit "project" = a name)
+  POST /api/spool   set a spool's grams left (a correction in its ledger, history.py)
+  POST /api/grams   set the grams a past print really used (overrides planned x progress)
+  POST /api/swap    answer a swap question {id, answer} (spools.manage; swaps.py). The open
+                    questions are in /api/status as "swaps" for people who may answer them
+  /api/admin/...    Claude sessions via tools/pshare (token, LAN only): queue with
+                    file/session, spools (GET/POST), nozzles (GET/POST), swaps (GET/POST), prints,
+                    import/print (one print from another printer app, tools/import_app). The same token also
+                    opens every other /api/ endpoint (except pressing print).
+Data lives in MariaDB (db.py), read-only JSON copies in /config/printer_share/export.
+
+Print bridge: a script on the PC that runs Bambu Studio (the repo's
+bridge/). A queue item's "Print" button records a request; the bridge
+polls /api/bridge/next, opens the item's 3MF in its own Studio window, slices,
+reads the Send dialog, presses Send and reports each step. Studio signs the
+command itself, so the printer stays in cloud mode. The bridge authenticates
+with the token in /config/printer_share/bridge_token.txt (created here; the
+PC reads it over Samba) and only from the LAN (no Cloudflare header).
+The bridge also sends the list of .3mf files on the PC (pcfiles.py) and, on
+request, a file's preview; that is what "Re-print" on a history entry and the
+queue's details use.
+  /api/graph        recorder history of temperatures, AMS humidity and plug power (sparklines, charts)
+  /api/thumb/NAME   a history thumbnail
+  /api/files        the shared print files (see files.py)
+  /api/file/PATH    download one shared file
+  /api/ws           the printer camera (MSE/HLS only), proxied to go2rtc
+  /api/hls/...      HLS segments for Safari/iOS, proxied to go2rtc
+  /video-*.js       go2rtc's player scripts
+
+Camera: this app's go2rtc is the ONLY thing that connects to the printer's
+camera. It re-streams over RTSP on the host loopback (rtsp://127.0.0.1:18556/
+printer, host network), and Home Assistant's dashboards use a Generic Camera
+reading that, so the printer serves one connection however many people watch.
+(HA's own go2rtc can't be tapped: its API isn't reachable from apps and it
+doesn't publish the camera under its entity name.) The go2rtc API listens on
+127.0.0.1 only and is limited to the player paths.
+"""
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import sys
+import time
+from datetime import datetime
+from html import escape as html_escape
+from pathlib import Path
+from urllib.parse import quote
+
+import aiohttp
+from aiohttp import WSMsgType, web
+
+import auth as authmod
+import db as dbmod
+import stores
+from files import SharedFiles
+from history import History, NOZZLE_STEADY
+from pcfiles import PcFiles
+import makerworld
+from swaps import Swaps
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("printer_share")
+
+OPTIONS = json.loads(Path("/data/options.json").read_text())
+# The built-in admin's login (Configuration tab); other users are in MariaDB.
+USERNAME = OPTIONS.get("username", "").strip()
+PASSWORD = OPTIONS.get("password", "")
+ADMIN_NAME = (OPTIONS.get("admin_name") or "Admin").strip()
+# The page's name (tab title, login page, home-screen app); option site_name (2.6).
+DEFAULT_SITE_NAME = "Sir prints-a-lot"
+SITE_NAME = (OPTIONS.get("site_name") or DEFAULT_SITE_NAME).strip()[:40]
+PRINTER_IP = OPTIONS.get("printer_ip", "").strip()
+ACCESS_CODE = OPTIONS.get("access_code", "")
+PREFIX = OPTIONS.get("entity_prefix", "").strip()
+END_TIME_ENTITY = (OPTIONS.get("end_time_entity") or "sensor.p2s_end_time_stable").strip()
+# The printer's smart plug (Zigbee, power monitoring) - not part of the Bambu
+# integration, so it has its own entity id.
+POWER_ENTITY = (OPTIONS.get("power_entity") or "sensor.3d_printer_plug_power").strip()
+PLATE_ENTITY = (OPTIONS.get("plate_entity") or "input_boolean.printer_plate_clear").strip()
+# Auto-start (1.19): the switch and the phone's Cancel button live in Home Assistant
+# (automation "3D Printer - Auto-start countdown" sends the notification).
+AUTOSTART_ENTITY = (OPTIONS.get("autostart_entity") or "input_boolean.printer_auto_start").strip()
+AUTOSTART_CANCEL_ENTITY = (OPTIONS.get("autostart_cancel_entity") or "input_button.printer_auto_start_cancel").strip()
+AUTOSTART_SECONDS = 30
+
+HA_API = "http://supervisor/core/api"
+
+BRIDGE_TOKEN_FILE = Path("/homeassistant/printer_share/bridge_token.txt")
+BRIDGE = {"seen": 0.0, "info": {}}
+BRIDGE_ONLINE_S = 90
+
+
+def bridge_token() -> str:
+    try:
+        tok = BRIDGE_TOKEN_FILE.read_text().strip()
+        if len(tok) >= 32:
+            return tok
+    except OSError:
+        pass
+    tok = secrets.token_hex(32)
+    BRIDGE_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    BRIDGE_TOKEN_FILE.write_text(tok + "\n")
+    return tok
+
+
+def num_option(key: str) -> float | None:
+    try:
+        return float(OPTIONS.get(key))
+    except (TypeError, ValueError):
+        return None
+
+HA_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
+APP_VERSION = os.environ.get("APP_VERSION") or None   # Dockerfile: from the Supervisor's BUILD_VERSION
+GO2RTC_PORT = 18766  # host network: avoid 1984 (Frigate) and HA's 11984
+GO2RTC = f"http://127.0.0.1:{GO2RTC_PORT}"
+# RTSP re-stream for Home Assistant's Generic Camera, on the host's loopback
+# only: rtsp://127.0.0.1:18556/printer
+RTSP_OUT = "127.0.0.1:18556"
+GO2RTC_CONFIG = Path("/tmp/go2rtc.yaml")
+STREAM = "printer"
+PORT = 8766
+WWW = Path(__file__).parent / "www"
+
+COOKIE = "ps_sid"
+OLD_COOKIE = "ps_session"            # 1.x single-login cookie, removed on sight
+# Browsers cap cookies at 400 days; the cookie is re-sent whenever the session
+# is used (auth.TOUCH_S), so it never runs out while someone opens the app.
+COOKIE_MAX_AGE = 400 * 24 * 3600
+MAX_FAILS = 5
+FAIL_WINDOW = 15 * 60
+
+# The only Home Assistant entities (and attributes) this app will ever read.
+# key -> (entity_id, attributes to include). With attributes, the value sent to
+# the browser is {"state": ..., attr: ...}; without, it is just the state.
+TRAY_ATTRS = ("name", "type", "color", "remain", "remaining_weight_g", "active", "empty")
+FIELDS = {
+    "printer_name": (f"sensor.{PREFIX}_printer_name", None),
+    "task_name": (f"sensor.{PREFIX}_task_name", None),
+    "print_status": (f"sensor.{PREFIX}_print_status", None),
+    "current_stage": (f"sensor.{PREFIX}_current_stage", None),
+    "progress": (f"sensor.{PREFIX}_print_progress", None),
+    "layer": (f"sensor.{PREFIX}_current_layer", None),
+    "total_layers": (f"sensor.{PREFIX}_total_layer_count", None),
+    "remaining_hours": (f"sensor.{PREFIX}_remaining_time", None),
+    "start_time": (f"sensor.{PREFIX}_start_time", None),
+    # The integration's end_time briefly jumps to the start time every ~5 min,
+    # so the page uses a stable template helper while printing and the raw
+    # sensor only for "finished at".
+    "end_time": (END_TIME_ENTITY, None),
+    "end_time_raw": (f"sensor.{PREFIX}_end_time", None),
+    "nozzle": (f"sensor.{PREFIX}_nozzle_temperature", None),
+    "nozzle_target": (f"sensor.{PREFIX}_nozzle_target_temperature", None),
+    "bed": (f"sensor.{PREFIX}_bed_temperature", None),
+    "bed_target": (f"sensor.{PREFIX}_bed_target_temperature", None),
+    "chamber": (f"sensor.{PREFIX}_chamber_temperature", None),
+    "filament": (f"sensor.{PREFIX}_active_tray", None),
+    "weight": (f"sensor.{PREFIX}_print_weight", None),
+    "length": (f"sensor.{PREFIX}_print_length", None),
+    "bed_type": (f"sensor.{PREFIX}_print_bed_type", None),
+    "nozzle_size": (f"sensor.{PREFIX}_nozzle_size", None),
+    "nozzle_type": (f"sensor.{PREFIX}_nozzle_type", None),
+    "speed": (f"sensor.{PREFIX}_speed_profile", ("modifier",)),
+    "skipped": (f"sensor.{PREFIX}_skipped_objects", None),
+    "fan_part": (f"sensor.{PREFIX}_cooling_fan_speed", None),
+    "fan_aux": (f"sensor.{PREFIX}_aux_fan_speed", None),
+    "fan_chamber": (f"sensor.{PREFIX}_chamber_fan_speed", None),
+    "fan_heatbreak": (f"sensor.{PREFIX}_heatbreak_fan_speed", None),
+    "wifi": (f"sensor.{PREFIX}_wi_fi_signal", None),
+    "power": (POWER_ENTITY, None),
+    "door": (f"binary_sensor.{PREFIX}_door", None),
+    "light": (f"light.{PREFIX}_chamber_light", None),
+    "timelapse": (f"binary_sensor.{PREFIX}_timelapse", None),
+    "hms": (f"binary_sensor.{PREFIX}_hms_errors", ("Count",)),
+    "ams_humidity": (f"sensor.{PREFIX}_ams_1_humidity", None),
+    "ams_humidity_index": (f"sensor.{PREFIX}_ams_1_humidity_index", None),
+    "ams_temp": (f"sensor.{PREFIX}_ams_1_temperature", None),
+    "tray_1": (f"sensor.{PREFIX}_ams_1_tray_1", TRAY_ATTRS),
+    "tray_2": (f"sensor.{PREFIX}_ams_1_tray_2", TRAY_ATTRS),
+    "tray_3": (f"sensor.{PREFIX}_ams_1_tray_3", TRAY_ATTRS),
+    "tray_4": (f"sensor.{PREFIX}_ams_1_tray_4", TRAY_ATTRS),
+    "tray_ext": (f"sensor.{PREFIX}_externalspool_external_spool", TRAY_ATTRS),
+    "online": (f"binary_sensor.{PREFIX}_online", None),
+    "error": (f"binary_sensor.{PREFIX}_print_error", None),
+    "cover_version": (f"image.{PREFIX}_cover_image", None),
+    # on = plate cleared; turned off when a print ends (automation
+    # "3D Printer - Notify print finished or failed"), on again by the page,
+    # the phone notification's button or a new print starting.
+    "plate_clear": (PLATE_ENTITY, None),
+}
+COVER_ENTITY = FIELDS["cover_version"][0]
+
+# Messages a viewer may send to go2rtc over the WebSocket.
+ALLOWED_WS_TYPES = {"mse", "hls"}
+
+
+# ---------------------------------------------------------------- sessions
+
+def set_session_cookie(response: web.StreamResponse, request: web.Request, token: str):
+    response.set_cookie(COOKIE, token, max_age=COOKIE_MAX_AGE, httponly=True,
+                        secure=is_https(request), samesite="Lax", path="/")
+
+
+def who(request: web.Request) -> str:
+    """Name for "by" fields: the user's display name, or claude/bridge for the token."""
+    return (request.get("user") or {}).get("name") or "page"
+
+
+def can(request: web.Request, perm: str) -> bool:
+    return perm in ((request.get("user") or {}).get("perms") or ())
+
+
+def need(request: web.Request, perm: str):
+    if not can(request, perm):
+        raise web.HTTPForbidden(text=f"You don't have permission to do that ({authmod.PERMS.get(perm, perm).lower()}).")
+
+
+async def audit(request: web.Request, action: str, detail: str = ""):
+    """Activity log (people only; the bridge's polling isn't logged)."""
+    user = request.get("user")
+    if user and user.get("token"):
+        user = {**user, "id": None}
+    await asyncio.to_thread(request.app["auth"].audit, user, action, detail, client_ip(request))
+
+
+def client_ip(request: web.Request) -> str:
+    return request.headers.get("CF-Connecting-IP") or request.remote or "?"
+
+
+def is_https(request: web.Request) -> bool:
+    return request.secure or request.headers.get("X-Forwarded-Proto") == "https"
+
+
+FAILS: dict[str, list[float]] = {}
+
+
+def too_many_fails(ip: str) -> bool:
+    now = time.time()
+    recent = [t for t in FAILS.get(ip, []) if now - t < FAIL_WINDOW]
+    FAILS[ip] = recent
+    return len(recent) >= MAX_FAILS
+
+
+# ---------------------------------------------------------------- middleware
+
+# Public: the login page and the install-as-app files (phones fetch the
+# manifest and icons without the session cookie; they hold nothing private).
+PWA_FILES = {"icon-192.png", "icon-512.png", "icon-maskable-512.png", "apple-touch-icon.png", "favicon.png"}
+PUBLIC_PATHS = {"/login", "/favicon.ico", "/manifest.webmanifest", "/apple-touch-icon.png"} | {f"/pwa/{f}" for f in PWA_FILES}
+
+SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' data: blob:; "
+        "media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'"
+    ),
+}
+
+
+# What the token (print bridge, Claude sessions via tools/pshare) may do on page
+# endpoints. Pressing ▶ and switching auto-start on stay refused for it in the
+# handlers (request["claude"]); it never manages users.
+TOKEN_PERMS = frozenset({"history.annotate", "queue.edit", "history.manage", "spools.manage", "print"})
+
+# Changes that need a permission (method, path) -> perm. /api/queue is checked per op in queue_op.
+ROUTE_PERMS = {
+    ("POST", "/api/note"): "history.annotate",
+    ("POST", "/api/fav"): "history.annotate",
+    ("POST", "/api/project"): "history.annotate",
+    ("POST", "/api/run"): "history.manage",
+    ("POST", "/api/grams"): "history.manage",
+    ("POST", "/api/spool"): "spools.manage",
+    ("POST", "/api/swap"): "spools.manage",
+    ("POST", "/api/plate"): "print",
+    ("POST", "/api/autostart"): "print",
+    ("GET", "/api/users"): "users.manage",
+    ("POST", "/api/users"): "users.manage",
+}
+
+
+async def resolve_user(request: web.Request) -> tuple[dict | None, bool, str | None]:
+    token = request.cookies.get(COOKIE)
+    if not token:
+        return None, False, None
+    try:
+        user, touched = await asyncio.to_thread(request.app["auth"].resolve, token, client_ip(request))
+    except Exception as err:  # noqa: BLE001
+        log.warning("Session check failed (MariaDB?): %s", err)
+        raise web.HTTPServiceUnavailable(text="The database is unavailable, try again in a minute.")
+    return user, touched, token
+
+
+@web.middleware
+async def auth_middleware(request: web.Request, handler):
+    tok = request.headers.get("X-Bridge-Token", "")
+    token_ok = bool(tok) and "CF-Connecting-IP" not in request.headers and hmac.compare_digest(tok, request.app["bridge_token"])
+    if request.path.startswith(("/api/bridge/", "/api/admin/")):
+        # The print bridge and Claude sessions (tools/pshare): token header,
+        # and only straight from the LAN (never through Cloudflare).
+        if not token_ok:
+            raise web.HTTPForbidden(text="token required (LAN only)")
+        request["claude"] = request.path.startswith("/api/admin/")
+        request["user"] = {"id": None, "name": "claude" if request["claude"] else "bridge", "role": "token",
+                           "perms": TOKEN_PERMS, "token": True}
+        return await handler(request)
+    if token_ok and request.path.startswith("/api/") and not request.path.startswith(("/api/users", "/api/account", "/api/me")):
+        request["claude"] = True      # pshare using a page endpoint (note, fav, run, queue)
+        request["user"] = {"id": None, "name": "claude", "role": "token", "perms": TOKEN_PERMS, "token": True}
+        perm = ROUTE_PERMS.get((request.method, request.path))
+        if perm:
+            need(request, perm)
+        return await handler(request)
+    touched, token = False, None
+    if request.path not in PUBLIC_PATHS:
+        user, touched, token = await resolve_user(request)
+        if not user:
+            if request.path.startswith("/api/"):
+                raise web.HTTPUnauthorized(text="login required")
+            raise web.HTTPFound("/login")
+        request["user"] = user
+        perm = ROUTE_PERMS.get((request.method, request.path))
+        if perm:
+            need(request, perm)
+    response = await handler(request)
+    if not isinstance(response, web.WebSocketResponse):
+        response.headers.update(SECURITY_HEADERS)
+        if touched and token and not response.prepared:
+            set_session_cookie(response, request, token)      # sliding: another 400 days
+    return response
+
+
+# ---------------------------------------------------------------- pages
+
+async def login_page(request: web.Request) -> web.Response:
+    user, _, _ = await resolve_user(request)
+    if user:
+        raise web.HTTPFound("/")
+    html = named((WWW / "login.html").read_text(encoding="utf-8"))
+    error = request.query.get("e", "")
+    messages = {"1": "Wrong username or password.", "2": "Too many attempts. Try again in 15 minutes."}
+    html = html.replace("{{error}}", messages.get(error, ""))
+    response = web.Response(text=html, content_type="text/html", headers={"Cache-Control": "no-store", **SECURITY_HEADERS})
+    if OLD_COOKIE in request.cookies:
+        response.del_cookie(OLD_COOKIE, path="/")
+    return response
+
+
+async def login_submit(request: web.Request) -> web.Response:
+    ip = client_ip(request)
+    if too_many_fails(ip):
+        log.warning("Login blocked for %s (too many failures)", ip)
+        raise web.HTTPFound("/login?e=2")
+    form = await request.post()
+    username = str(form.get("username", ""))[:80]
+    auth = request.app["auth"]
+    user = await asyncio.to_thread(auth.check_login, username, str(form.get("password", ""))[:200])
+    if not user:
+        FAILS.setdefault(ip, []).append(time.time())
+        log.warning("Failed login for %r from %s", username.strip().lower()[:40], ip)
+        await asyncio.to_thread(auth.audit, None, "login failed", username.strip().lower()[:40], ip)
+        await asyncio.sleep(1)
+        raise web.HTTPFound("/login?e=1")
+    FAILS.pop(ip, None)
+    token = await asyncio.to_thread(auth.create_session, user, ip, request.headers.get("User-Agent", ""))
+    log.info("Login: %s from %s", user["name"], ip)
+    await asyncio.to_thread(auth.audit, user, "login", "", ip)
+    response = web.Response(status=302, headers={"Location": "/"})
+    set_session_cookie(response, request, token)
+    response.del_cookie(OLD_COOKIE, path="/")
+    return response
+
+
+async def logout(request: web.Request) -> web.Response:
+    user = request.get("user")
+    if user and user.get("sid"):
+        await asyncio.to_thread(request.app["auth"].end_session, user["sid"])
+        await audit(request, "logout")
+    response = web.Response(status=302, headers={"Location": "/login"})
+    response.del_cookie(COOKIE, path="/")
+    return response
+
+
+# app.js is referenced with a fingerprint of its content, so a deploy is
+# picked up at once instead of browsers (or Cloudflare) serving a stale copy.
+def named(html: str) -> str:
+    """The page's own name (option site_name) in place of the default one."""
+    return html.replace(DEFAULT_SITE_NAME, html_escape(SITE_NAME))
+
+
+APP_JS_VERSION = hashlib.sha256((WWW / "app.js").read_bytes()).hexdigest()[:12]
+INDEX_HTML = named((WWW / "index.html").read_text(encoding="utf-8")).replace(
+    'src="./app.js"', f'src="./app.js?v={APP_JS_VERSION}"')
+# The Filament drawer's and the detailed charts' own files, fingerprinted the same way.
+DRAWER_FILES = {"drawer.js": "application/javascript", "drawer.css": "text/css",
+                "charts.js": "application/javascript", "charts.css": "text/css",
+                "account.js": "application/javascript", "account.css": "text/css"}
+ACCOUNT_HTML = named((WWW / "account.html").read_text(encoding="utf-8"))
+for _name in DRAWER_FILES:
+    _v = hashlib.sha256((WWW / _name).read_bytes()).hexdigest()[:12]
+    INDEX_HTML = INDEX_HTML.replace(f'"./{_name}"', f'"./{_name}?v={_v}"')
+    ACCOUNT_HTML = ACCOUNT_HTML.replace(f'"./{_name}"', f'"./{_name}?v={_v}"')
+
+
+async def drawer_file(request: web.Request) -> web.Response:
+    name = request.path.lstrip("/")
+    return web.FileResponse(WWW / name, headers={"Content-Type": DRAWER_FILES[name],
+                                                 "Cache-Control": "private, max-age=31536000, immutable"})
+
+
+async def index(request: web.Request) -> web.Response:
+    return web.Response(text=INDEX_HTML, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+MANIFEST = {**json.loads((WWW / "pwa" / "manifest.webmanifest").read_text(encoding="utf-8")),
+            "name": SITE_NAME, "short_name": SITE_NAME}
+
+
+async def manifest(request: web.Request) -> web.Response:
+    return web.Response(text=json.dumps(MANIFEST, ensure_ascii=False), headers={
+        "Content-Type": "application/manifest+json", "Cache-Control": "public, max-age=86400"})
+
+
+async def pwa_file(request: web.Request) -> web.Response:
+    name = request.match_info.get("name") or "favicon.png"
+    if request.path == "/apple-touch-icon.png":
+        name = "apple-touch-icon.png"
+    elif request.path == "/favicon.ico":
+        name = "favicon.png"
+    if name not in PWA_FILES:
+        raise web.HTTPNotFound()
+    return web.FileResponse(WWW / "pwa" / name, headers={"Content-Type": "image/png",
+                                                         "Cache-Control": "public, max-age=86400"})
+
+
+async def app_js(request: web.Request) -> web.Response:
+    return web.FileResponse(WWW / "app.js", headers={"Cache-Control": "private, max-age=31536000, immutable"})
+
+
+# ---------------------------------------------------------------- HA data
+
+STATUS_CACHE: dict = {"at": 0.0, "data": None}
+STATUS_LOCK = asyncio.Lock()
+
+
+async def fetch_state(http: aiohttp.ClientSession, entity_id: str, attrs):
+    try:
+        async with http.get(f"{HA_API}/states/{entity_id}", headers={"Authorization": f"Bearer {HA_TOKEN}"},
+                            timeout=aiohttp.ClientTimeout(total=5)) as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json()
+    except Exception as err:  # noqa: BLE001
+        log.debug("State fetch failed for %s: %s", entity_id, err)
+        return None
+    state = data.get("state")
+    state = None if state in ("unknown", "unavailable") else state
+    if not attrs:
+        return state
+    source = data.get("attributes") or {}
+    return {"state": state, **{a: source.get(a) for a in attrs}}
+
+
+# Series for the sparklines and the detailed charts, from HA's recorder.
+GRAPH_SENSORS = {
+    "nozzle": f"sensor.{PREFIX}_nozzle_temperature",
+    "nozzle_target": f"sensor.{PREFIX}_nozzle_target_temperature",
+    "bed": f"sensor.{PREFIX}_bed_temperature",
+    "bed_target": f"sensor.{PREFIX}_bed_target_temperature",
+    "chamber": f"sensor.{PREFIX}_chamber_temperature",
+    "ams_temp": f"sensor.{PREFIX}_ams_1_temperature",
+    "ams_humidity": f"sensor.{PREFIX}_ams_1_humidity",
+    "power": POWER_ENTITY,
+}
+GRAPH_HOURS = (1, 6, 24, 72)
+GRAPH_POINTS = 720          # per series after thinning
+GRAPH_CACHE: dict[int, dict] = {}
+GRAPH_LOCK = asyncio.Lock()
+
+
+def thin(points: list, start: float, span: float, average: bool = False) -> list:
+    """At most ~GRAPH_POINTS per series. Default: per time bucket the first,
+    min, max and last value (spikes stay visible). average=True: one mean
+    per bucket, for the plug power, whose bed-heater cycling (50-250 W)
+    would otherwise draw a solid band."""
+    if average:
+        # Buckets longer than a heater cycle: 90 s, or range/240 when wider.
+        size = max(span / 240, 90.0)
+    elif len(points) <= GRAPH_POINTS:
+        return points
+    else:
+        size = span / (GRAPH_POINTS / 3)
+    out, bucket, key = [], [], None
+
+    def flush():
+        if not bucket:
+            return
+        if average:
+            out.append((bucket[0][0], round(sum(v for _, v in bucket) / len(bucket), 1)))
+            return
+        lo = min(bucket, key=lambda p: p[1])
+        hi = max(bucket, key=lambda p: p[1])
+        out.extend(sorted({id(p): p for p in (bucket[0], lo, hi, bucket[-1])}.values(), key=lambda p: p[0]))
+
+    for t, v in points:
+        k = int((t - start) // size)
+        if k != key:
+            flush()
+            bucket, key = [], k
+        bucket.append((t, v))
+    flush()
+    return out
+
+
+async def graph_data(app: web.Application, hours: int) -> dict:
+    async with GRAPH_LOCK:
+        cached = GRAPH_CACHE.get(hours)
+        if cached and time.time() - cached["at"] < 60:
+            return cached["data"]
+        now = time.time()
+        start = now - hours * 3600
+        out = {k: [] for k in GRAPH_SENSORS}
+        try:
+            async with app["http"].get(
+                    f"{HA_API}/history/period/{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(start))}",
+                    params={"filter_entity_id": ",".join(GRAPH_SENSORS.values()),
+                            "minimal_response": "", "no_attributes": ""},
+                    headers={"Authorization": f"Bearer {HA_TOKEN}"},
+                    timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                rows = await resp.json() if resp.status == 200 else []
+            by_entity = {v: k for k, v in GRAPH_SENSORS.items()}
+            for series in rows:
+                if not series:
+                    continue
+                key = by_entity.get(series[0].get("entity_id"))
+                if not key:
+                    continue
+                pts = []
+                for point in series:
+                    try:
+                        t = datetime.fromisoformat(point.get("last_changed").replace("Z", "+00:00")).timestamp()
+                        pts.append((max(t, start), float(point.get("state"))))
+                    except (TypeError, ValueError, AttributeError):
+                        pass
+                out[key] = [[round(t * 1000), v] for t, v in thin(pts, start, now - start, key == "power")]
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
+            log.debug("Graph history failed: %s", err)
+        data = {"start": round(start * 1000), "end": round(now * 1000), "hours": hours, "series": out}
+        GRAPH_CACHE[hours] = {"at": time.time(), "data": data}
+        return data
+
+
+async def graph(request: web.Request) -> web.Response:
+    """Recorder history for the charts: ?hours=1|6|24|72. Times are epoch ms."""
+    try:
+        hours = int(request.query.get("hours", "1"))
+    except ValueError:
+        hours = 1
+    if hours not in GRAPH_HOURS:
+        hours = 1
+    return web.json_response(await graph_data(request.app, hours), headers={"Cache-Control": "no-store"})
+
+
+async def current_status(app: web.Application) -> dict:
+    async with STATUS_LOCK:
+        if time.time() - STATUS_CACHE["at"] > 2 or STATUS_CACHE["data"] is None:
+            http = app["http"]
+            values = await asyncio.gather(*(fetch_state(http, e, a) for e, a in FIELDS.values()))
+            STATUS_CACHE["data"] = dict(zip(FIELDS.keys(), values))
+            STATUS_CACHE["data"]["price_per_kg"] = num_option("filament_price_per_kg")
+            STATUS_CACHE["data"]["currency"] = (OPTIONS.get("currency") or "").strip()
+            STATUS_CACHE["at"] = time.time()
+    return STATUS_CACHE["data"]
+
+
+async def status(request: web.Request) -> web.Response:
+    async with STATUS_LOCK:
+        if time.time() - STATUS_CACHE["at"] > 2 or STATUS_CACHE["data"] is None:
+            http = request.app["http"]
+            values = await asyncio.gather(*(fetch_state(http, e, a) for e, a in FIELDS.values()))
+            STATUS_CACHE["data"] = dict(zip(FIELDS.keys(), values))
+            STATUS_CACHE["data"]["price_per_kg"] = num_option("filament_price_per_kg")
+            STATUS_CACHE["data"]["currency"] = (OPTIONS.get("currency") or "").strip()
+            STATUS_CACHE["at"] = time.time()
+    # What each AMS slot holds: the spool and its ledger grams/% (the AMS % only as a hint).
+    # The nozzle recorded as on the printer (2.2) and a lasting difference to what it reports.
+    data = {**STATUS_CACHE["data"], "spools": request.app["history"].slot_info,
+            "nozzle_info": request.app["history"].nozzle_info, "app_version": APP_VERSION,
+            "autostart": autostart_view(), "me": me_view(request),
+            # Swap questions (2.3) only for people who may answer them.
+            "swaps": request.app["swaps"].view() if can(request, "spools.manage") else []}
+    return web.json_response(data, headers={"Cache-Control": "no-store"})
+
+
+async def cover(request: web.Request) -> web.Response:
+    http = request.app["http"]
+    try:
+        async with http.get(f"{HA_API}/image_proxy/{COVER_ENTITY}",
+                            headers={"Authorization": f"Bearer {HA_TOKEN}"},
+                            timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            if resp.status != 200:
+                raise web.HTTPNotFound()
+            body = await resp.read()
+            ctype = resp.headers.get("Content-Type", "image/png")
+    except aiohttp.ClientError:
+        raise web.HTTPNotFound()
+    return web.Response(body=body, content_type=ctype.split(";")[0],
+                        headers={"Cache-Control": "private, max-age=60"})
+
+
+async def history(request: web.Request) -> web.Response:
+    view = request.app["history"].view()
+    files, pc = request.app["files"], request.app["pcfiles"]
+    queued = {i.get("from_run") for i in request.app["history"].queue.queued() if i.get("from_run")}
+    for e in view["entries"]:
+        e["file"] = files.match(e.get("title"))
+        # Re-print: is the .3mf on the PC (then ▶ works) and is it queued already?
+        e["on_pc"] = bool(pc.match(e.get("title")))
+        if e.get("id") in queued:
+            e["queued"] = True
+    return web.json_response(view, headers={"Cache-Control": "no-store"})
+
+
+async def note(request: web.Request) -> web.Response:
+    """Set or clear the comment on one past print: JSON {"id": "c123", "text": "..."}.
+    Any logged-in viewer may edit (owner's choice, 2026-11-17). JSON only, so a
+    cross-site form cannot post here."""
+    body = await json_body(request)
+    entry_id, text = str(body.get("id", "")), str(body.get("text") or "")
+    hist = request.app["history"]
+    known = {i for e in hist.entries() for i in (e.get("id"), e.get("local_id")) if i}
+    if entry_id not in known:
+        raise web.HTTPNotFound(text="no such print")
+    try:
+        await asyncio.to_thread(hist.notes.set, entry_id, text, who(request))
+    except (ValueError, OSError) as err:
+        log.warning("Saving note failed: %s", err)
+        raise web.HTTPBadRequest(text="could not save")
+    log.info("Note %s on %s by %s (%s)", "set" if text.strip() else "cleared", entry_id, who(request), client_ip(request))
+    await audit(request, "comment", f"{entry_id}: {text.strip()[:200] or '(removed)'}")
+    asyncio.create_task(hist.publish(force=True))
+    return web.json_response({"ok": True, "id": entry_id, "note": hist.notes.text(entry_id)})
+
+
+async def fav(request: web.Request) -> web.Response:
+    """Star or unstar a past print: JSON {"id": "c123", "fav": true}. Anyone logged in."""
+    body = await json_body(request)
+    hist = request.app["history"]
+    entry_id = str(body.get("id", ""))
+    entry = next((e for e in hist.entries() if entry_id in (e.get("id"), e.get("local_id"))), None)
+    if entry is None:
+        raise web.HTTPNotFound(text="no such print")
+    on = body.get("fav") is True
+    await asyncio.to_thread(hist.favs.set, [entry["id"], entry.get("local_id")], on)
+    log.info("Favourite %s %s by %s (%s)", entry["id"], "on" if on else "off", who(request), client_ip(request))
+    return web.json_response({"ok": True, "id": entry["id"], "fav": on})
+
+
+async def projects_get(request: web.Request) -> web.Response:
+    """Every project with its prints (ids, newest first) and queue items. Names are public."""
+    hist = request.app["history"]
+    out = {k: {**v, "prints": [], "queue": []} for k, v in hist.projects.view().items()}
+    for e in hist.entries():
+        if e.get("project") in out and not e.get("deleted"):
+            out[e["project"]]["prints"].append({"id": e["id"], "title": e.get("title"), "start": e.get("start"),
+                                                "result": e.get("result")})
+    for it in hist.queue.items():
+        if it.get("project") in out:
+            out[it["project"]]["queue"].append({"id": it["id"], "title": it.get("title"), "status": it.get("status")})
+    return web.json_response({"projects": out}, headers={"Cache-Control": "no-store"})
+
+
+async def project_op(request: web.Request) -> web.Response:
+    """Projects (2.4), JSON:
+      {"op": "assign", "print": "c123", "project": "Gridfinity drawer"}   put a past print in a project
+                                       (made when no project has that name; "" takes the print out)
+      {"op": "star", "id": "P1", "on": true}                              star / unstar a whole project
+      {"op": "rename", "id": "P1", "name": "..."}"""
+    body = await json_body(request)
+    hist = request.app["history"]
+    op, by = body.get("op"), who(request)
+    try:
+        if op == "assign":
+            pid_ = str(body.get("print") or "")
+            entry = next((e for e in hist.entries() if pid_ and pid_ in (e.get("id"), e.get("local_id"))), None)
+            if entry is None:
+                raise web.HTTPNotFound(text="no such print")
+            name = str(body.get("project") or "").strip()
+            proj = await asyncio.to_thread(hist.projects.ensure, name, by) if name else None
+            await asyncio.to_thread(hist.projects.assign, [entry["id"], entry.get("local_id")], proj, by)
+            detail = f"{entry.get('title') or entry['id']} -> {name or '(none)'}"
+        elif op == "star":
+            pid_ = str(body.get("id") or "")
+            await asyncio.to_thread(hist.projects.star, pid_, body.get("on") is True)
+            detail = f"{pid_} {'on' if body.get('on') is True else 'off'}"
+        elif op == "rename":
+            pid_ = str(body.get("id") or "")
+            await asyncio.to_thread(hist.projects.rename, pid_, str(body.get("name") or ""))
+            detail = f"{pid_} -> {str(body.get('name') or '').strip()[:80]}"
+        else:
+            raise web.HTTPBadRequest(text="bad op")
+    except KeyError:
+        raise web.HTTPNotFound(text="no such project")
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    await asyncio.to_thread(hist.projects.drop_unused, hist.queue.items())
+    log.info("Project %s by %s (%s): %s", op, by, client_ip(request), detail)
+    await audit(request, f"project {op}", detail)
+    asyncio.create_task(hist.publish(force=True))
+    return web.json_response({"ok": True, "projects": hist.projects.view()})
+
+
+async def admin_queue(request: web.Request) -> web.Response:
+    """The queue with file and session (viewers never get these)."""
+    return web.json_response(request.app["history"].queue.load(), headers={"Cache-Control": "no-store"})
+
+
+async def admin_prints(request: web.Request) -> web.Response:
+    """Compact list of all prints (newest first), deleted ones included: ids for notes/favourites."""
+    keep = ("id", "local_id", "title", "design_title", "start", "end", "duration", "result", "progress", "used", "used_share",
+            "grams_set", "weight", "cost", "kwh",
+            "note", "fav", "deleted", "nozzle", "project")
+    out = []
+    for e in request.app["history"].entries():
+        row = {k: e.get(k) for k in keep if e.get(k) is not None}
+        row["filaments"] = [{k: f.get(k) for k in ("name", "grams", "spool", "tray")} for f in e.get("filaments") or []]
+        out.append(row)
+    return web.json_response({"prints": out}, headers={"Cache-Control": "no-store"})
+
+
+async def admin_spools_get(request: web.Request) -> web.Response:
+    hist = request.app["history"]
+    trays = await hist.trays(with_empty=True)
+    rows = await hist.refresh_spools(trays)
+    return web.json_response({"spools": rows, "pending": hist.spools.pending(),
+                              "loaded": hist.spools.loaded(), "trays": trays}, headers={"Cache-Control": "no-store"})
+
+
+async def admin_spools_post(request: web.Request) -> web.Response:
+    """Spool changes: see stores.Spools.op (load, unload, empty, set, add, dismiss),
+    plus "left" {spool, left, note?} (grams left, see spool_left)."""
+    body = await json_body(request)
+    if body.get("op") == "left":
+        return await spool_left(request, body)
+    hist = request.app["history"]
+    try:
+        out = await asyncio.to_thread(hist.spools.op, body, str(body.get("by") or "claude")[:20])
+    except KeyError as err:
+        raise web.HTTPNotFound(text=str(err).strip("'"))
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    await hist.refresh_spools()
+    asyncio.create_task(hist.publish(force=True))
+    return web.json_response(out)
+
+
+async def admin_import_print(request: web.Request) -> web.Response:
+    """Import one print from another printer app (tools/import_app, token only):
+    {"source", "print": {title, start, end, result, progress, weight}, "photo": base64 | null}.
+    See History.import_local."""
+    body = await json_body(request)
+    photo = None
+    if body.get("photo"):
+        try:
+            photo = base64.b64decode(body["photo"], validate=True)
+        except ValueError:
+            raise web.HTTPBadRequest(text="photo must be base64")
+    hist = request.app["history"]
+    try:
+        out = await hist.import_local(body.get("print") or {}, photo, str(body.get("source") or "import"))
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    if not out.get("skipped"):
+        await audit(request, "import print", f"{out['id']} from {str(body.get('source') or '')[:100]}")
+    return web.json_response(out)
+
+
+async def swaps_get(request: web.Request) -> web.Response:
+    sw = request.app["swaps"]
+    return web.json_response({"swaps": sw.view(), "notify": sw.notify or None, "listening": sw.listening},
+                             headers={"Cache-Control": "no-store"})
+
+
+async def swap_answer(request: web.Request) -> web.Response:
+    """Answer a swap question (swaps.py): {"id": "c12" | "nz", "answer": "ok" | "S21" | "storage" | "empty" |
+    "yes" | "no" | "dismiss"}. Page (spools.manage) and pshare."""
+    body = await json_body(request)
+    try:
+        out = await request.app["swaps"].answer(body.get("id"), body.get("answer"), who(request))
+    except KeyError as err:
+        raise web.HTTPNotFound(text=str(err).strip("'"))
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    return web.json_response(out)
+
+
+async def admin_nozzles_get(request: web.Request) -> web.Response:
+    hist = request.app["history"]
+    info = await hist.refresh_nozzles()
+    return web.json_response({"nozzles": hist.nozzle_rows(hist.entries()), "info": info},
+                             headers={"Cache-Control": "no-store"})
+
+
+async def admin_nozzles_post(request: web.Request) -> web.Response:
+    """Nozzle changes: see stores.Nozzles.op (add, install, undo, set, retire)."""
+    body = await json_body(request)
+    hist = request.app["history"]
+    try:
+        out = await asyncio.to_thread(hist.nozzles.op, body, str(body.get("by") or "claude")[:20])
+    except KeyError as err:
+        raise web.HTTPNotFound(text=str(err).strip("'"))
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    await audit(request, f"nozzle {body.get('op')}", "; ".join(out["lines"])[:500])
+    await hist.refresh_nozzles()
+    asyncio.create_task(hist.publish(force=True))
+    return web.json_response(out)
+
+
+async def spool_left(request: web.Request, body: dict | None = None) -> web.Response:
+    """Set a spool's grams left (e.g. after weighing it): {"spool": "S2", "left": 510, "note"?}.
+    Stored as a correction in its ledger (history.set_spool_left)."""
+    if body is None:
+        body = await json_body(request)
+    hist = request.app["history"]
+    try:
+        out = await asyncio.to_thread(hist.set_spool_left, body.get("spool"), body.get("left"), who(request),
+                                      str(body.get("note") or "")[:255])
+    except KeyError as err:
+        raise web.HTTPNotFound(text=str(err).strip("'"))
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    await audit(request, "spool left", f"{out['spool']}: {out['was_g']:g} g -> {out['left_g']:g} g")
+    await hist.refresh_spools()
+    asyncio.create_task(hist.publish(force=True))
+    return web.json_response(out)
+
+
+async def print_grams(request: web.Request) -> web.Response:
+    """Grams a past print really used: {"id": "c123", "grams": 12.5, "note"?}; grams null or "" removes it."""
+    body = await json_body(request)
+    hist = request.app["history"]
+    try:
+        out = await asyncio.to_thread(hist.set_print_grams, str(body.get("id", "")), body.get("grams"), who(request),
+                                      str(body.get("note") or "")[:255])
+    except KeyError:
+        raise web.HTTPNotFound(text="no such print")
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    await audit(request, "print grams", f"{out['id']}: {out['was_g']} g -> {'planned' if out['grams'] is None else out['grams']}")
+    await hist.refresh_spools()
+    asyncio.create_task(hist.publish(force=True))
+    return web.json_response(out)
+
+
+async def json_body(request: web.Request) -> dict:
+    """JSON-only POST bodies, so a cross-site form cannot post to the API."""
+    if request.content_type != "application/json":
+        raise web.HTTPUnsupportedMediaType(text="JSON only")
+    try:
+        body = await request.json()
+    except ValueError:
+        raise web.HTTPBadRequest(text="bad JSON")
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="bad JSON")
+    return body
+
+
+async def run_op(request: web.Request) -> web.Response:
+    """Delete or restore a past run: {"id": "c123", "op": "delete"|"restore"}.
+    A deleted run leaves the list; its filament and cost still count."""
+    body = await json_body(request)
+    hist = request.app["history"]
+    entry_id, op = str(body.get("id", "")), body.get("op")
+    entry = next((e for e in hist.entries() if entry_id in (e.get("id"), e.get("local_id"))), None)
+    if entry is None or op not in ("delete", "restore"):
+        raise web.HTTPNotFound(text="no such print")
+    if op == "delete":
+        await asyncio.to_thread(hist.deleted.delete, entry, who(request))
+    else:
+        await asyncio.to_thread(hist.deleted.restore, entry.get("id"), entry.get("local_id"))
+    log.info("Run %s %s by %s (%s)", entry["id"], op + "d", who(request), client_ip(request))
+    await audit(request, f"run {op}", f"{entry.get('title') or entry['id']}")
+    asyncio.create_task(hist.publish(force=True))
+    return web.json_response({"ok": True})
+
+
+ACTIVE = {"running", "prepare", "pause", "init", "slicing"}
+
+
+def bridge_info() -> dict:
+    seen = BRIDGE["seen"]
+    auto = BRIDGE.get("plate_auto") or {}
+    return {"online": time.time() - seen < BRIDGE_ONLINE_S, "seen": round(seen) if seen else None,
+            "plate_auto_at": round(auto["at"]) if auto.get("at") else None, "plate_auto_reason": auto.get("reason"),
+            **{k: BRIDGE["info"].get(k) for k in ("host", "version", "studio")}}
+
+
+def queue_payload(app) -> dict:
+    """The queue as viewers see it. Viewers never get the Claude
+    session name or the file's folder, which can be private; the bridge gets
+    full items through its own API."""
+    out = app["history"].queue_view()
+    pc = app["pcfiles"]
+    for key in ("queued", "printing", "done"):
+        out[key] = [{**{k: v for k, v in it.items() if k not in ("session", "file")},
+                     "file_name": it["file"].replace(chr(92), "/").split("/")[-1] if it.get("file") else None,
+                     # plates / time / grams / colours of the .3mf, from the bridge's file list
+                     "fileinfo": PcFiles.public(pc.info(it.get("file")))}
+                    for it in out[key]]
+    out["projects"] = app["history"].projects.view()
+    out["bridge"] = bridge_info()
+    out["autostart"] = autostart_view()
+    return out
+
+
+async def print_blockers(app) -> list[str]:
+    """Why a print can't be sent right now (empty = OK)."""
+    st = await current_status(app)
+    why = []
+    if not bridge_info()["online"]:
+        why.append("the print bridge on the PC is offline")
+    if st.get("online") != "on":
+        why.append("the printer is offline")
+    if st.get("print_status") in ACTIVE:
+        why.append("the printer is busy")
+    if st.get("plate_clear") != "on":
+        why.append("the plate isn't marked clear")
+    return why
+
+
+async def queue_get(request: web.Request) -> web.Response:
+    return web.json_response(queue_payload(request.app), headers={"Cache-Control": "no-store"})
+
+
+async def queue_op(request: web.Request) -> web.Response:
+    """Up next: {"op": "add", "title", "note", "link", "minutes"}, {"op": "order", "ids": [...]}
+    or {"op": "move"|"remove"|"done"|"requeue"|"edit", "id", ...}."""
+    body = await json_body(request)
+    hist = request.app["history"]
+    by = who(request)
+    if not request.get("claude"):
+        # Only Claude sessions (token) attach a PC file path, a session or
+        # their own "by"; from the page, ▶ could otherwise print any path.
+        for k in ("file", "session", "by"):
+            body.pop(k, None)
+    need(request, "print" if body.get("op") in ("print", "print_cancel") else "queue.edit")
+    if body.get("op") == "reprint":
+        # {"op": "reprint", "run": "<history id>"}: the past print goes to the end of the queue.
+        run = str(body.get("run") or "")
+        entry = next((e for e in hist.entries() if run and run in (e.get("id"), e.get("local_id"))), None)
+        if entry is None:
+            raise web.HTTPNotFound(text="no such print")
+        pc = request.app["pcfiles"]
+        f = pc.match(entry.get("title"))
+        item = await asyncio.to_thread(hist.queue.add_reprint, entry, by, f["path"] if f else None,
+                                       pc.thumb(f["path"]) if f and not entry.get("thumb") else None)
+        log.info("Queue reprint of %s (%s) by %s (%s)", entry["id"], "file on the PC" if f else "no file", by, client_ip(request))
+        await audit(request, "queue reprint", entry.get("title") or entry["id"])
+        asyncio.create_task(hist.publish(force=True))
+        return web.json_response({**queue_payload(request.app), "added": item["id"]})
+    if body.get("op") in ("print", "print_cancel"):
+        if request.get("claude"):
+            raise web.HTTPForbidden(text="printing is the owner's decision: press ▶ on the page")
+        iid = str(body.get("id") or "")
+        try:
+            if body["op"] == "print":
+                why = await print_blockers(request.app)
+                it = next((i for i in hist.queue.items() if i.get("id") == iid), None)
+                info = request.app["pcfiles"].info((it or {}).get("file"))
+                if info and (info.get("plates") or 1) > 1:
+                    why.append(f"the file has {info['plates']} plates and the bridge prints single-plate files only")
+                if why:
+                    raise web.HTTPConflict(text="Can't print: " + ", ".join(why) + ".")
+                item = await asyncio.to_thread(hist.queue.request_print, iid, by)
+                await asyncio.to_thread(hist.events.add, "requested", item, f"Print of '{item['title']}' requested on the page by {by}.")
+            else:
+                item = await asyncio.to_thread(hist.queue.cancel_print, iid)
+                await asyncio.to_thread(hist.events.add, "cancelled", item, f"Print request for '{item['title']}' cancelled by {by}.")
+        except KeyError:
+            raise web.HTTPNotFound(text="no such item")
+        except ValueError as err:
+            raise web.HTTPConflict(text=str(err))
+        log.info("Queue %s %s by %s (%s)", body["op"], iid, by, client_ip(request))
+        await audit(request, body["op"].replace("_", " "), item.get("title") or iid)
+        return web.json_response(queue_payload(request.app))
+    extra = None
+    if body.get("op") == "add":
+        # A MakerWorld link: its design id ties the item to the real print
+        # (history.py), and MakerWorld gives name, picture, time and filaments.
+        design, profile = makerworld.parse(str(body.get("link") or ""))
+        if design:
+            extra = {"design_id": design}
+            info = await makerworld.fetch(request.app["http"], design, profile)
+            if info:
+                if not str(body.get("title") or "").strip() and info.get("title"):
+                    body["title"] = info["title"]
+                extra["mw"] = {k: info[k] for k in ("title", "instance_id", "profile", "prediction", "weight") if k in info}
+                extra["filaments"] = info.get("filaments")
+                raw = await makerworld.cover(request.app["http"], info.get("covers") or [])
+                extra["thumb"] = await hist._save_thumb(raw) if raw else None
+            elif not str(body.get("title") or "").strip():
+                raise web.HTTPBadGateway(text="Couldn't read that MakerWorld page right now; type a name and add it again.")
+    before = {i.get("id"): i.get("title") for i in hist.queue.items()}
+    try:
+        if body.get("op") in ("add", "edit") and "project" in body:
+            # Projects (2.4) are given by name; a new name makes a new project.
+            name = str(body.get("project") or "").strip()
+            body["project"] = await asyncio.to_thread(hist.projects.ensure, name, by) if name else ""
+        await asyncio.to_thread(hist.queue.op, body, by, extra)
+    except KeyError:
+        raise web.HTTPNotFound(text="no such item")
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    if body.get("op") in ("add", "edit", "remove"):
+        await asyncio.to_thread(hist.projects.drop_unused, hist.queue.items())
+    log.info("Queue %s by %s (%s)", body.get("op"), by, client_ip(request))
+    if body.get("op") != "order":     # reordering isn't worth a log line
+        await audit(request, f"queue {body.get('op')}", str(body.get("title") or before.get(str(body.get("id") or "")) or ""))
+    asyncio.create_task(hist.publish(force=True))
+    return web.json_response(queue_payload(request.app))
+
+
+# ---------------------------------------------------------------- auto-start
+
+# While the switch (AUTOSTART_ENTITY) is on and everything is ready (plate
+# clear, printer online and idle, bridge online, nothing being sent), the
+# FIRST queued item starts after a 30 s countdown, if it can be printed by
+# the bridge (a single-plate .3mf on the PC, last attempt not refused). The
+# countdown shows on the page and on the phone; Cancel (page, phone, or the
+# HA button) stops it, and that item then waits until the plate is cleared
+# again, the first item changes, or the switch is turned off and on.
+# The order is respected: an unprintable first item blocks, it isn't skipped.
+AUTO: dict = {"countdown": None, "skip": None, "plate_epoch": 0, "last_plate": None, "cancel_seen": None,
+              "waiting": None, "on": False}
+
+
+def autostart_view() -> dict:
+    cd = AUTO["countdown"]
+    return {"on": AUTO["on"], "waiting": AUTO["waiting"], "seconds": AUTOSTART_SECONDS,
+            "countdown": {"item": cd["item"], "title": cd["title"], "left": max(0, round(cd["deadline"] - time.time()))}
+            if cd else None}
+
+
+async def _ha_post(app, path: str, payload: dict) -> bool:
+    try:
+        async with app["http"].post(f"{HA_API}/{path}", headers={"Authorization": f"Bearer {HA_TOKEN}"}, json=payload,
+                                    timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            return resp.status == 200
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return False
+
+
+async def _autostart_event(app, phase: str, title: str, reason: str = ""):
+    if not await _ha_post(app, "events/printer_share_autostart",
+                          {"phase": phase, "title": title, "seconds": AUTOSTART_SECONDS, "reason": reason}):
+        log.warning("Auto-start: could not tell Home Assistant (%s)", phase)
+
+
+async def autostart_cancel(app, reason: str, by_user: bool):
+    cd = AUTO["countdown"]
+    if not cd:
+        return
+    AUTO["countdown"] = None
+    if by_user:
+        AUTO["skip"] = {"item": cd["item"], "epoch": AUTO["plate_epoch"]}
+        await asyncio.to_thread(app["history"].db.kv_set, "autostart_skip", AUTO["skip"])
+    log.info("Auto-start countdown for '%s' stopped: %s", cd["title"], reason)
+    await _autostart_event(app, "cancelled", cd["title"], reason)
+
+
+def autostart_blockers(item: dict | None, items: list[dict], st: dict, pc) -> list[str]:
+    """Why the first queued item can't auto-start now (empty = it can)."""
+    if not item:
+        return ["the queue is empty"]
+    why = []
+    pr = (item.get("print") or {}).get("state")
+    info = pc.info(item.get("file"))
+    if not item.get("file"):
+        why.append("#1 has no .3mf on the PC (start it from Bambu Handy, or move a printable one up)")
+    elif info and (info.get("plates") or 1) > 1:
+        why.append(f"#1's file has {info['plates']} plates (the bridge prints single-plate files only)")
+    if pr in ("refused", "failed", "cancelled"):
+        why.append("#1's last attempt was not sent: press ▶ to try it again")
+    if pr in ("sent", "started"):
+        why.append("#1 was just sent and hasn't started yet")
+    if any((i.get("print") or {}).get("state") in stores.IN_FLIGHT for i in items):
+        why.append("a print is being sent")
+    if not bridge_info()["online"]:
+        why.append("the print bridge on the PC is offline")
+    if st.get("online") != "on":
+        why.append("the printer is offline")
+    if st.get("print_status") in ACTIVE:
+        why.append("the printer is busy")
+    if st.get("plate_clear") != "on":
+        why.append("the plate isn't marked clear")
+    skip = AUTO["skip"]
+    if skip and skip.get("item") == item.get("id") and skip.get("epoch") == AUTO["plate_epoch"]:
+        why.append("its countdown was cancelled: it waits until the plate is cleared again")
+    if time.time() - AUTO.get("last_request", 0) < 180:      # safety net against a double start
+        why.append("a print was auto-started less than 3 minutes ago")
+    return why
+
+
+async def autostart_tick(app):
+    http = app["http"]
+    keys = {"on": AUTOSTART_ENTITY, "cancel": AUTOSTART_CANCEL_ENTITY, "plate_clear": PLATE_ENTITY,
+            "online": f"binary_sensor.{PREFIX}_online", "print_status": f"sensor.{PREFIX}_print_status"}
+    vals = dict(zip(keys, await asyncio.gather(*(fetch_state(http, e, None) for e in keys.values()))))
+    hist = app["history"]
+    # Plate cleared again (off -> on) starts a new "epoch": a cancelled item may count down again.
+    if AUTO["last_plate"] == "on" and vals["plate_clear"] == "off":
+        AUTO["plate_epoch"] += 1
+    AUTO["last_plate"] = vals["plate_clear"] or AUTO["last_plate"]
+    # The HA Cancel button (phone notification or dashboard) was pressed.
+    if AUTO["cancel_seen"] is None:
+        AUTO["cancel_seen"] = vals["cancel"] or ""
+    elif vals["cancel"] and vals["cancel"] != AUTO["cancel_seen"]:
+        AUTO["cancel_seen"] = vals["cancel"]
+        await autostart_cancel(app, "cancelled from the phone", True)
+    on = vals["on"] == "on"
+    if on != AUTO["on"]:
+        AUTO["on"] = on
+        AUTO["skip"] = None                    # switching it off and on forgets a cancel
+        log.info("Auto-start switched %s", "on" if on else "off")
+    if not on:
+        AUTO["waiting"] = None
+        await autostart_cancel(app, "auto-start was switched off", False)
+        return
+    items = hist.queue.items()
+    first = next((i for i in items if i.get("status") == "queued"), None)
+    why = autostart_blockers(first, items, vals, app["pcfiles"])
+    AUTO["waiting"] = why[0] if why else None
+    cd = AUTO["countdown"]
+    if why:
+        await autostart_cancel(app, why[0], False)
+        return
+    if cd and cd["item"] != first["id"]:
+        await autostart_cancel(app, "the first item changed", False)
+        cd = None
+    if not cd:
+        AUTO["countdown"] = {"item": first["id"], "title": first["title"], "deadline": time.time() + AUTOSTART_SECONDS}
+        log.info("Auto-start: '%s' starts in %d s", first["title"], AUTOSTART_SECONDS)
+        await _autostart_event(app, "countdown", first["title"])
+        return
+    if time.time() < cd["deadline"]:
+        return
+    # Time's up: check everything once more with fresh data, then press ▶.
+    AUTO["countdown"] = None
+    STATUS_CACHE["at"] = 0
+    late = await print_blockers(app)
+    if late:
+        log.info("Auto-start: not started at the last check: %s", ", ".join(late))
+        await _autostart_event(app, "cancelled", first["title"], late[0])
+        return
+    try:
+        item = await asyncio.to_thread(hist.queue.request_print, first["id"], "auto-start")
+    except (KeyError, ValueError) as err:
+        log.info("Auto-start: not started: %s", err)
+        await _autostart_event(app, "cancelled", first["title"], str(err))
+        return
+    await asyncio.to_thread(hist.events.add, "requested", item,
+                            f"Auto-start: print of '{item['title']}' requested after the {AUTOSTART_SECONDS} s countdown.")
+    AUTO["last_request"] = time.time()
+    log.info("Auto-start: print of '%s' requested", item["title"])
+    await _autostart_event(app, "sent", item["title"])
+
+
+async def autostart_loop(app):
+    try:
+        AUTO["skip"] = await asyncio.to_thread(app["history"].db.kv_get, "autostart_skip")
+    except Exception as err:  # noqa: BLE001
+        log.warning("Auto-start: reading the last cancel failed: %s", err)
+    while True:
+        try:
+            await autostart_tick(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("Auto-start check failed")
+        await asyncio.sleep(1 if AUTO["countdown"] else 4)
+
+
+async def autostart_op(request: web.Request) -> web.Response:
+    """{"op": "set", "on": bool} or {"op": "cancel"}. Anyone logged in (owner's
+    choice, 2026-11-18). Claude sessions may cancel or switch off, never on."""
+    body = await json_body(request)
+    app = request.app
+    if body.get("op") == "cancel":
+        await autostart_cancel(app, f"cancelled on the page by {who(request)}", True)
+        await audit(request, "auto-start cancel")
+    elif body.get("op") == "set":
+        on = body.get("on") is True
+        if on and request.get("claude"):
+            raise web.HTTPForbidden(text="switching auto-start on is the owner's decision")
+        if not await _ha_post(app, f"services/input_boolean/turn_{'on' if on else 'off'}", {"entity_id": AUTOSTART_ENTITY}):
+            raise web.HTTPBadGateway(text="Home Assistant did not answer")
+        AUTO["on"] = on
+        AUTO["skip"] = None
+        if not on:
+            AUTO["waiting"] = None
+            await autostart_cancel(app, "auto-start was switched off", False)
+        log.info("Auto-start switched %s by %s (%s)", "on" if on else "off", who(request), client_ip(request))
+        await audit(request, f"auto-start {'on' if on else 'off'}")
+    else:
+        raise web.HTTPBadRequest(text="bad op")
+    return web.json_response(queue_payload(app))
+
+
+# ---------------------------------------------------------------- print bridge API
+
+def _bridge_seen(request: web.Request):
+    BRIDGE["seen"] = time.time()
+    for k in ("host", "version", "studio"):
+        v = request.headers.get(f"X-Bridge-{k.capitalize()}")
+        if v:
+            BRIDGE["info"][k] = v[:80]
+
+
+async def bridge_status_payload(app) -> dict:
+    st = await current_status(app)
+    return {k: st.get(k) for k in ("online", "print_status", "current_stage", "task_name", "plate_clear", "progress",
+                                   "door", "light")}
+
+
+async def bridge_next(request: web.Request) -> web.Response:
+    """Heartbeat + the next job (a requested print, now claimed)."""
+    _bridge_seen(request)
+    hist = request.app["history"]
+    job = await asyncio.to_thread(hist.queue.claim)
+    if job:
+        why = await print_blockers(request.app)
+        if why:
+            # Things changed since the button was pressed.
+            msg = "Not sent: " + ", ".join(why) + "."
+            job = await asyncio.to_thread(hist.queue.report, job["id"], "refused", msg)
+            await asyncio.to_thread(hist.events.add, "refused", job, msg)
+            job = None
+    # Queue items with a file but no picture (or top view) yet: what the bridge sent
+    # for that file before goes on them; files it never sent are asked for.
+    pc = request.app["pcfiles"]
+    lacking = [i for i in hist.queue.items() if i.get("file") and i.get("status") != "done"
+               and (not i.get("thumb") or not i.get("thumb_top"))]
+    for path in {i["file"] for i in lacking if pc.thumb(i["file"])}:
+        await asyncio.to_thread(hist.queue.set_thumb, path, pc.thumb(path), pc.top(path))
+    want = pc.wanted([i["file"] for i in lacking])
+    return web.json_response({"job": job, "status": await bridge_status_payload(request.app),
+                              "events_seq": hist.events.load()["seq"], "want_thumbs": want})
+
+
+async def bridge_files(request: web.Request) -> web.Response:
+    """The .3mf files on the PC: {"files": [{path, size, mtime, plates, prediction,
+    weight, filaments: [{color, type, grams}]}]} (print_jobs first)."""
+    _bridge_seen(request)
+    body = await json_body(request)
+    pc, hist = request.app["pcfiles"], request.app["history"]
+    n = await asyncio.to_thread(pc.update, body.get("files") or [])
+    attached = await asyncio.to_thread(hist.queue.attach_files, lambda t: (pc.match(t) or {}).get("path"))
+    if attached:
+        log.info("Bridge file list: %d re-print(s) got their .3mf", attached)
+    return web.json_response({"ok": True, "files": n})
+
+
+async def bridge_thumb(request: web.Request) -> web.Response:
+    """A file's preview: {"path", "png": base64} or {"path", "error"}."""
+    _bridge_seen(request)
+    body = await json_body(request)
+    path = str(body.get("path") or "")
+    pc, hist = request.app["pcfiles"], request.app["history"]
+    if not any(i.get("file") == path for i in hist.queue.items()):
+        raise web.HTTPNotFound(text="no queue item has this file")
+    short = path.replace(chr(92), "/").split("/")[-1]
+    if body.get("error") or not body.get("png"):
+        pc.mark_failed(path)
+        log.info("Bridge: no preview for %s (%s)", short, str(body.get("error") or "empty")[:100])
+        return web.json_response({"ok": True})
+    try:
+        raw = base64.b64decode(str(body["png"]), validate=True)
+    except ValueError:
+        raise web.HTTPBadRequest(text="bad base64")
+    name = await hist._save_thumb(raw)
+    if not name:
+        pc.mark_failed(path)
+        raise web.HTTPBadRequest(text="not a PNG/JPEG/WebP image under 5 MB")
+    # The top view (bridge 1.3+): "" = the file has none. A bridge before 1.3 doesn't send the key:
+    # keep the picture, ask again in 30 min (pcfiles.wanted) instead of on every poll.
+    top = None
+    if "top" in body:
+        top = ""
+        if body.get("top"):
+            try:
+                top = await hist._save_thumb(base64.b64decode(str(body["top"]), validate=True)) or ""
+            except ValueError:
+                top = ""
+    else:
+        pc.mark_failed(path)
+    await asyncio.to_thread(pc.set_thumb, path, name, top)
+    n = await asyncio.to_thread(hist.queue.set_thumb, path, name, top or None)
+    log.info("Bridge: preview for %s%s -> %d item(s)", short, " + top view" if top else "", n)
+    return web.json_response({"ok": True, "thumb": name, "top": top or None})
+
+
+async def bridge_status(request: web.Request) -> web.Response:
+    _bridge_seen(request)
+    return web.json_response({**await bridge_status_payload(request.app),
+                              "blockers": await print_blockers(request.app)})
+
+
+async def bridge_report(request: web.Request) -> web.Response:
+    """{"id", "state", "message", "details": {time, grams, printer, warnings, send_enabled}}"""
+    _bridge_seen(request)
+    body = await json_body(request)
+    hist = request.app["history"]
+    try:
+        item = await asyncio.to_thread(hist.queue.report, str(body.get("id") or ""), str(body.get("state") or ""),
+                                       str(body.get("message") or ""), body.get("details") or None)
+    except KeyError:
+        raise web.HTTPNotFound(text="no such item")
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    if item["print"]["state"] in ("sent", "refused", "failed"):
+        await asyncio.to_thread(hist.events.add, item["print"]["state"], item, item["print"].get("message") or "")
+    log.info("Bridge: %s -> %s %s", item["id"], item["print"]["state"], item["print"].get("message") or "")
+    return web.json_response({"ok": True})
+
+
+async def bridge_frame(request: web.Request) -> web.Response:
+    """One camera frame (JPEG) for the bridge's empty-plate check."""
+    _bridge_seen(request)
+    cam = (OPTIONS.get("photo_camera") or "camera.p2s_shared").strip()
+    try:
+        async with request.app["http"].get(f"{HA_API}/camera_proxy/{cam}", headers={"Authorization": f"Bearer {HA_TOKEN}"},
+                                           timeout=aiohttp.ClientTimeout(total=20)) as resp:
+            if resp.status != 200:
+                raise web.HTTPBadGateway(text=f"camera: HTTP {resp.status}")
+            body = await resp.read()
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        raise web.HTTPBadGateway(text="camera unreachable")
+    return web.Response(body=body, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+async def bridge_plate(request: web.Request) -> web.Response:
+    """The bridge saw an empty plate on the camera: {"clear": true, "reason": "..."}.
+    Only marks it clear (never starts anything) and only while the printer is idle."""
+    _bridge_seen(request)
+    body = await json_body(request)
+    st = await current_status(request.app)
+    if not body.get("clear"):
+        raise web.HTTPBadRequest(text="the bridge can only mark the plate clear")
+    if st.get("print_status") in ACTIVE:
+        raise web.HTTPConflict(text="printer is busy")
+    if st.get("plate_clear") == "on":
+        return web.json_response({"ok": True, "already": True})
+    async with request.app["http"].post(f"{HA_API}/services/input_boolean/turn_on",
+                                        headers={"Authorization": f"Bearer {HA_TOKEN}"}, json={"entity_id": PLATE_ENTITY},
+                                        timeout=aiohttp.ClientTimeout(total=10)) as resp:
+        if resp.status != 200:
+            raise web.HTTPBadGateway(text=f"Home Assistant said {resp.status}")
+    BRIDGE["plate_auto"] = {"at": time.time(), "reason": str(body.get("reason") or "")[:300]}
+    STATUS_CACHE["at"] = 0
+    log.info("Plate marked clear by the camera check: %s", BRIDGE["plate_auto"]["reason"])
+    return web.json_response({"ok": True})
+
+
+async def bridge_events(request: web.Request) -> web.Response:
+    _bridge_seen(request)
+    try:
+        after = int(request.query.get("after", "0"))
+    except ValueError:
+        after = 0
+    return web.json_response(request.app["history"].events.after(after))
+
+
+async def plate(request: web.Request) -> web.Response:
+    """{"clear": true|false}: sets the plate helper in Home Assistant."""
+    body = await json_body(request)
+    service = "turn_on" if body.get("clear") else "turn_off"
+    try:
+        async with request.app["http"].post(f"{HA_API}/services/input_boolean/{service}",
+                                            headers={"Authorization": f"Bearer {HA_TOKEN}"},
+                                            json={"entity_id": PLATE_ENTITY},
+                                            timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            if resp.status != 200:
+                raise web.HTTPBadGateway(text=f"Home Assistant said {resp.status}")
+    except aiohttp.ClientError:
+        raise web.HTTPBadGateway(text="Home Assistant unreachable")
+    STATUS_CACHE["at"] = 0  # the next /api/status shows it
+    log.info("Plate marked %s by %s (%s)", "clear" if body.get("clear") else "not clear", who(request), client_ip(request))
+    await audit(request, "plate " + ("clear" if body.get("clear") else "not clear"))
+    return web.json_response({"ok": True})
+
+
+async def filament(request: web.Request) -> web.Response:
+    """Filament drawer: stock, spending and usage per product (history.py)."""
+    hist = request.app["history"]
+    trays = await hist.trays(with_empty=True)
+    await hist.refresh_spools(trays)
+    await hist.refresh_nozzles()
+    report = hist.filament_report(hist.entries(), [t for t in trays if not t.get("empty")])
+    return web.json_response(report, headers={"Cache-Control": "no-store"})
+
+
+# ---------------------------------------------------------------- people (auth.py)
+
+def me_view(request: web.Request) -> dict | None:
+    u = request.get("user")
+    if not u:
+        return None
+    return {"id": u.get("id"), "name": u.get("name"), "username": u.get("username"), "role": u.get("role"),
+            "role_label": authmod.ROLES.get(u.get("role"), {}).get("label", u.get("role")),
+            "perms": sorted(u.get("perms") or ()), "builtin": bool(u.get("builtin"))}
+
+
+async def me(request: web.Request) -> web.Response:
+    return web.json_response(me_view(request), headers={"Cache-Control": "no-store"})
+
+
+async def account_page(request: web.Request) -> web.Response:
+    return web.Response(text=ACCOUNT_HTML, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+async def account_get(request: web.Request) -> web.Response:
+    u, auth = request["user"], request.app["auth"]
+    sessions = await asyncio.to_thread(auth.sessions_of, u["id"])
+    for s in sessions:
+        s["current"] = s["id"] == u["sid"][:12]
+    out = {"me": me_view(request), "sessions": sessions, "min_password": authmod.MIN_PASSWORD}
+    return web.json_response(out, headers={"Cache-Control": "no-store"})
+
+
+async def account_post(request: web.Request) -> web.Response:
+    """Own account: {"op": "password", "current", "new"} | {"op": "logout_device", "id"} | {"op": "logout_others"}."""
+    body = await json_body(request)
+    u, auth = request["user"], request.app["auth"]
+    op = body.get("op")
+    if op == "password":
+        if u["builtin"]:
+            raise web.HTTPBadRequest(text="The built-in admin's password is set in the app's Configuration tab.")
+        if not await asyncio.to_thread(auth.verify_user_password, u["id"], str(body.get("current") or "")[:200]):
+            await asyncio.sleep(1)
+            raise web.HTTPForbidden(text="The current password is wrong.")
+        try:
+            await asyncio.to_thread(auth.set_password, u["id"], str(body.get("new") or ""), keep_sid=u["sid"])
+        except ValueError as err:
+            raise web.HTTPBadRequest(text=str(err))
+        await audit(request, "password changed", "own; other devices logged out")
+    elif op == "logout_device":
+        n = await asyncio.to_thread(auth.end_sessions, u["id"], only=str(body.get("id") or "")[:12] or "-")
+        await audit(request, "device logged out", f"{n} session(s)")
+    elif op == "logout_others":
+        n = await asyncio.to_thread(auth.end_sessions, u["id"], keep=u["sid"])
+        await audit(request, "other devices logged out", f"{n} session(s)")
+    else:
+        raise web.HTTPBadRequest(text="bad op")
+    return await account_get(request)
+
+
+async def users_get(request: web.Request) -> web.Response:
+    auth = request.app["auth"]
+    users, log_rows, shadowed, admin_sessions = await asyncio.gather(
+        asyncio.to_thread(auth.list_users), asyncio.to_thread(auth.recent_audit, 150),
+        asyncio.to_thread(auth.admin_shadowed), asyncio.to_thread(auth.sessions_of, 0))
+    return web.json_response({
+        "users": users, "audit": log_rows,
+        "roles": [{"key": k, **v} for k, v in authmod.ROLES.items()],
+        "perms": [{"key": k, "label": v} for k, v in authmod.PERMS.items()],
+        "admin": {"username": auth.admin_username, "name": auth.admin_name, "shadowed": shadowed,
+                  "devices": len(admin_sessions)},
+        "me": me_view(request), "min_password": authmod.MIN_PASSWORD,
+    }, headers={"Cache-Control": "no-store"})
+
+
+async def users_post(request: web.Request) -> web.Response:
+    """Admins: {"op": "create", username, name, role, password, perms?} |
+    {"op": "update", id, name?, role?, perms?, enabled?} | {"op": "password", id, password} |
+    {"op": "logout", id} | {"op": "delete", id}. `perms` = the ticked permissions;
+    what differs from the role is stored per user."""
+    body = await json_body(request)
+    u, auth = request["user"], request.app["auth"]
+    op = body.get("op")
+
+    def deltas(role):
+        if "perms" not in body or role not in authmod.ROLES:
+            return None, None
+        ticked = set(authmod.clean_perm_list(body.get("perms")))
+        base = set(authmod.ROLES[role]["perms"])
+        return sorted(ticked - base), sorted(base - ticked)
+
+    try:
+        if op == "create":
+            role = str(body.get("role") or "viewer")
+            add, remove = deltas(role)
+            uid = await asyncio.to_thread(auth.create_user, str(body.get("username") or ""), str(body.get("name") or ""),
+                                          role, str(body.get("password") or ""), add, remove, u["name"])
+            await audit(request, "user added", f"{body.get('name')} ({body.get('username')}), {role}")
+            return web.json_response({"ok": True, "id": uid})
+        try:
+            uid = int(body.get("id"))
+        except (TypeError, ValueError):
+            raise web.HTTPBadRequest(text="bad id")
+        target = await asyncio.to_thread(auth.get_user, uid)
+        if not target:
+            raise web.HTTPNotFound(text="no such user")
+        self_ = uid == u["id"]
+        if op == "update":
+            role = str(body.get("role") or target["role"])
+            add, remove = deltas(role)
+            if self_ and (body.get("enabled") is False or "users.manage" not in authmod.effective_perms(
+                    role, add if add is not None else target["add"], remove if remove is not None else target["remove"])):
+                raise web.HTTPBadRequest(text="You can't disable yourself or take away your own user management.")
+            out = await asyncio.to_thread(auth.update_user, uid, name=body.get("name"), role=role, add=add, remove=remove,
+                                          enabled=body.get("enabled") if "enabled" in body else None)
+            changes = [f"{k}: {target[k]} → {out[k]}" for k in ("name", "role", "enabled") if target[k] != out[k]]
+            if target["perms"] != out["perms"]:
+                changes.append("permissions: " + (", ".join(out["perms"]) or "view only"))
+            await audit(request, "user changed", f"{out['name']}: " + ("; ".join(changes) or "no change"))
+        elif op == "password":
+            await asyncio.to_thread(auth.set_password, uid, str(body.get("password") or ""),
+                                    keep_sid=u["sid"] if self_ else None)
+            await audit(request, "password reset", f"{target['name']} (devices logged out)")
+        elif op == "logout":
+            n = await asyncio.to_thread(auth.end_sessions, uid, keep=u["sid"] if self_ else None)
+            await audit(request, "devices logged out", f"{target['name']}: {n}")
+        elif op == "delete":
+            if self_:
+                raise web.HTTPBadRequest(text="You can't delete yourself.")
+            await asyncio.to_thread(auth.delete_user, uid)
+            await audit(request, "user deleted", f"{target['name']} ({target['username']})")
+        else:
+            raise web.HTTPBadRequest(text="bad op")
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    except KeyError:
+        raise web.HTTPNotFound(text="no such user")
+    return web.json_response({"ok": True})
+
+
+async def files_list(request: web.Request) -> web.Response:
+    return web.json_response({"files": request.app["files"].listing()}, headers={"Cache-Control": "no-store"})
+
+
+async def file_download(request: web.Request) -> web.StreamResponse:
+    path = request.app["files"].resolve(request.match_info["path"])
+    if path is None:
+        raise web.HTTPNotFound()
+    log.info("Download of %s by %s", path.name, client_ip(request))
+    return web.FileResponse(path, headers={
+        "Cache-Control": "private, no-store",
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(path.name)}",
+    })
+
+
+async def thumb(request: web.Request) -> web.Response:
+    path = History.thumb_path(request.match_info["name"])
+    if path is None:
+        raise web.HTTPNotFound()
+    return web.FileResponse(path, headers={"Cache-Control": "private, max-age=86400"})
+
+
+# ---------------------------------------------------------------- video
+
+PLAYER_JS: dict[str, bytes] = {}
+
+
+async def player_js(request: web.Request) -> web.Response:
+    name = request.match_info["name"]
+    if name not in PLAYER_JS:
+        try:
+            async with request.app["http"].get(f"{GO2RTC}/{name}") as resp:
+                if resp.status != 200:
+                    raise web.HTTPServiceUnavailable(text="player not ready")
+                PLAYER_JS[name] = await resp.read()
+        except aiohttp.ClientError:
+            raise web.HTTPServiceUnavailable(text="player not ready")
+    return web.Response(body=PLAYER_JS[name], content_type="application/javascript",
+                        headers={"Cache-Control": "no-cache"})
+
+
+async def ws_proxy(request: web.Request) -> web.WebSocketResponse:
+    client = web.WebSocketResponse(max_msg_size=0, heartbeat=30)
+    await client.prepare(request)
+    http = request.app["http"]
+    try:
+        # The stream name is fixed here, whatever the viewer asked for.
+        async with http.ws_connect(f"{GO2RTC}/api/ws?src={STREAM}", max_msg_size=0) as upstream:
+
+            async def viewer_to_go2rtc():
+                async for msg in client:
+                    if msg.type != WSMsgType.TEXT:
+                        break
+                    try:
+                        if json.loads(msg.data).get("type") not in ALLOWED_WS_TYPES:
+                            continue
+                    except (ValueError, AttributeError):
+                        continue
+                    await upstream.send_str(msg.data)
+
+            async def go2rtc_to_viewer():
+                try:
+                    async for msg in upstream:
+                        if msg.type == WSMsgType.TEXT:
+                            await client.send_str(msg.data)
+                        elif msg.type == WSMsgType.BINARY:
+                            await client.send_bytes(msg.data)
+                        else:
+                            break
+                except ConnectionResetError:  # aiohttp ClientConnectionResetError subclasses it
+                    pass  # the viewer closed the page
+
+            tasks = [asyncio.create_task(viewer_to_go2rtc()), asyncio.create_task(go2rtc_to_viewer())]
+            _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+    except aiohttp.ClientError as err:
+        log.warning("go2rtc WebSocket failed: %s", err)
+    finally:
+        await client.close()
+    return client
+
+
+async def hls_proxy(request: web.Request) -> web.StreamResponse:
+    tail = request.match_info["tail"]
+    url = f"{GO2RTC}/api/hls/{tail}"
+    try:
+        async with request.app["http"].get(url, params=request.query) as resp:
+            out = web.StreamResponse(status=resp.status)
+            out.content_type = resp.headers.get("Content-Type", "application/octet-stream").split(";")[0]
+            out.headers["Cache-Control"] = "no-store"
+            out.headers.update(SECURITY_HEADERS)
+            await out.prepare(request)
+            async for chunk in resp.content.iter_chunked(64 * 1024):
+                await out.write(chunk)
+            await out.write_eof()
+            return out
+    except aiohttp.ClientError:
+        raise web.HTTPServiceUnavailable()
+
+
+# ---------------------------------------------------------------- go2rtc process
+
+PROCS: dict = {}
+
+async def run_go2rtc(app: web.Application):
+    direct = f"rtspx://bblp:{quote(ACCESS_CODE, safe='')}@{PRINTER_IP}:322/streaming/live/1"
+    config = {
+        "api": {
+            "listen": f"127.0.0.1:{GO2RTC_PORT}",
+            "allow_paths": ["/api/ws", "/api/hls/playlist.m3u8", "/api/hls/segment.ts",
+                            "/api/hls/init.mp4", "/api/hls/segment.m4s",
+                            "/video-rtc.js", "/video-stream.js"],
+        },
+        "rtsp": {"listen": RTSP_OUT},
+        "webrtc": {"listen": ""},
+        "srtp": {"listen": ""},
+        "streams": {STREAM: direct},
+    }
+    GO2RTC_CONFIG.write_text(json.dumps(config))
+    GO2RTC_CONFIG.chmod(0o600)
+    while True:
+        proc = await asyncio.create_subprocess_exec("/usr/local/bin/go2rtc", "-c", str(GO2RTC_CONFIG))
+        PROCS["go2rtc"] = proc
+        code = await proc.wait()
+        log.warning("go2rtc exited with code %s, restarting in 5 s", code)
+        await asyncio.sleep(5)
+
+
+async def on_startup(app: web.Application):
+    app["http"] = aiohttp.ClientSession()
+    app["go2rtc_task"] = asyncio.create_task(run_go2rtc(app))
+    # Data: MariaDB (waits for it; HA starts MariaDB before apps like this one).
+    stores.use(await dbmod.connect(app["http"], HA_TOKEN))
+    app["auth"] = authmod.Auth(stores.DB, USERNAME, PASSWORD, ADMIN_NAME)
+    if await asyncio.to_thread(app["auth"].admin_shadowed):
+        log.warning("Users: a user has the Configuration tab's username (%s) and wins at login; "
+                    "set your own admin username/password there", USERNAME)
+    pruned = await asyncio.to_thread(app["auth"].prune)
+    if any(pruned):
+        log.info("Users: removed %d expired session(s), %d old activity line(s)", *pruned)
+    global APP_VERSION
+    if not APP_VERSION:
+        try:
+            async with app["http"].get("http://supervisor/addons/self/info", headers={"Authorization": f"Bearer {HA_TOKEN}"},
+                                       timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                APP_VERSION = ((await resp.json(content_type=None)).get("data") or {}).get("version")
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            pass
+    app["files"] = SharedFiles()
+    app["pcfiles"] = PcFiles(stores.DB)
+    app["history"] = History(app["http"], HA_API, HA_TOKEN, OPTIONS, PREFIX)
+    app["history"].pcfiles = app["pcfiles"]      # queue estimates from sliced .3mf files
+    # Up next "realistic" estimate (2.5): when the running print ends, plate clear, auto-start on
+    app["history"].eta_entities = {"end": END_TIME_ENTITY, "plate": PLATE_ENTITY, "autostart": AUTOSTART_ENTITY}
+    app["history"].start()
+    # Swap questions (2.3): page, and phone pushes via notify_service when set.
+    app["swaps"] = Swaps(app["history"], app["http"], HA_API, HA_TOKEN, OPTIONS.get("notify_service") or "",
+                         OPTIONS.get("public_url") or "", NOZZLE_STEADY)
+    app["swaps"].audit = lambda name, detail: app["auth"].audit({"id": None, "name": name}, "swap answer", detail)
+    app["swaps"].start()
+    app["bridge_token"] = bridge_token()
+    app["autostart_task"] = asyncio.create_task(autostart_loop(app))
+
+
+async def on_cleanup(app: web.Application):
+    app["go2rtc_task"].cancel()
+    app["autostart_task"].cancel()
+    await app["history"].stop()
+    await app["swaps"].stop()
+    proc = PROCS.get("go2rtc")
+    if proc and proc.returncode is None:
+        proc.terminate()
+    await app["http"].close()
+
+
+def main():
+    problems = []
+    if not USERNAME or not PASSWORD:
+        problems.append("the admin username and password")
+    if not ACCESS_CODE:
+        problems.append("access_code")
+    if not PRINTER_IP or not PREFIX:
+        problems.append("printer_ip and entity_prefix")
+    if problems:
+        log.error("Not configured: set %s in the app's Configuration tab, then restart.", ", ".join(problems))
+        sys.exit(1)
+    if len(PASSWORD) < 10:
+        log.warning("The admin password is shorter than 10 characters; consider a longer one.")
+
+    # 8 MB: an imported print carries its photo (base64, tools/import_app).
+    app = web.Application(middlewares=[auth_middleware], client_max_size=8 * 1024 * 1024)
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    app.router.add_get("/login", login_page)
+    app.router.add_post("/login", login_submit)
+    app.router.add_get("/logout", logout)
+    app.router.add_get("/", index)
+    app.router.add_get("/account", account_page)
+    app.router.add_get("/api/me", me)
+    app.router.add_get("/api/account", account_get)
+    app.router.add_post("/api/account", account_post)
+    app.router.add_get("/api/users", users_get)
+    app.router.add_post("/api/users", users_post)
+    app.router.add_get("/app.js", app_js)
+    for _name in DRAWER_FILES:
+        app.router.add_get(f"/{_name}", drawer_file)
+    app.router.add_get("/manifest.webmanifest", manifest)
+    app.router.add_get("/pwa/{name}", pwa_file)
+    app.router.add_get("/apple-touch-icon.png", pwa_file)
+    app.router.add_get("/favicon.ico", pwa_file)
+    app.router.add_get("/api/status", status)
+    app.router.add_get("/api/graph", graph)
+    app.router.add_get("/api/cover", cover)
+    app.router.add_get("/api/history", history)
+    app.router.add_get("/api/filament", filament)
+    app.router.add_post("/api/note", note)
+    app.router.add_post("/api/run", run_op)
+    app.router.add_post("/api/fav", fav)
+    app.router.add_get("/api/projects", projects_get)
+    app.router.add_post("/api/project", project_op)
+    app.router.add_post("/api/spool", spool_left)
+    app.router.add_post("/api/swap", swap_answer)
+    app.router.add_get("/api/admin/swaps", swaps_get)
+    app.router.add_post("/api/admin/swaps", swap_answer)
+    app.router.add_post("/api/grams", print_grams)
+    app.router.add_get("/api/admin/queue", admin_queue)
+    app.router.add_get("/api/admin/prints", admin_prints)
+    app.router.add_post("/api/admin/import/print", admin_import_print)
+    app.router.add_get("/api/admin/spools", admin_spools_get)
+    app.router.add_post("/api/admin/spools", admin_spools_post)
+    app.router.add_get("/api/admin/nozzles", admin_nozzles_get)
+    app.router.add_post("/api/admin/nozzles", admin_nozzles_post)
+    app.router.add_get("/api/queue", queue_get)
+    app.router.add_post("/api/queue", queue_op)
+    app.router.add_post("/api/plate", plate)
+    app.router.add_post("/api/autostart", autostart_op)
+    app.router.add_get("/api/bridge/next", bridge_next)
+    app.router.add_get("/api/bridge/status", bridge_status)
+    app.router.add_post("/api/bridge/report", bridge_report)
+    app.router.add_get("/api/bridge/events", bridge_events)
+    app.router.add_get("/api/bridge/frame", bridge_frame)
+    app.router.add_post("/api/bridge/plate", bridge_plate)
+    app.router.add_post("/api/bridge/files", bridge_files)
+    app.router.add_post("/api/bridge/thumb", bridge_thumb)
+    app.router.add_get("/api/thumb/{name}", thumb)
+    app.router.add_get("/api/files", files_list)
+    app.router.add_get("/api/file/{path:.+}", file_download)
+    app.router.add_get("/api/ws", ws_proxy)
+    app.router.add_get("/api/hls/{tail:.*}", hls_proxy)
+    app.router.add_get(r"/{name:video-(?:rtc|stream)\.js}", player_js)
+    log.info("%s listening on port %s", SITE_NAME, PORT)
+    web.run_app(app, host="0.0.0.0", port=PORT, access_log=None, print=None)
+
+
+if __name__ == "__main__":
+    main()
