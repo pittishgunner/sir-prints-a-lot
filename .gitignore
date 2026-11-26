@@ -7,7 +7,6 @@ bridge/frames/
 bridge/bridge.log*
 bridge/state.json
 tests/.scratch/
-.deployed
 # this PC's own values (see local.example.json)
 local.json
 bridge/config.json
