@@ -17,6 +17,8 @@ so the export can be checked before anything is written:
         - filament_prices.json, when there is none yet;
         - the spools (S1..), when there are none yet: state, AMS slot, grams left;
         - the shared files, copied into \\\\HOST\\share\\printer_files.
+      On a Mac, mount HOST's config and share shares in Finder first (Go ->
+      Connect to Server -> smb://HOST/config, smb://HOST/share): /Volumes/...
       Wait until the app shows the Bambu Cloud history before importing, so
       the photos join those prints instead of standing alone.
 
@@ -28,6 +30,7 @@ import base64
 import getpass
 import http.cookiejar
 import json
+import os
 import shutil
 import sys
 import urllib.error
@@ -173,12 +176,24 @@ def spool_plan(filament: dict) -> list[dict]:
 
 # ---------------------------------------------------------------- import
 
+def share_root(host: str, share: str, mounts: str | None = None) -> Path:
+    """Home Assistant's Samba share ("config", "share") as a folder: \\\\host\\share
+    on Windows; on a Mac the share mounted in Finder (Go -> Connect to Server ->
+    smb://host/share), i.e. /Volumes/share, or <mounts>/share with --mounts."""
+    if mounts:
+        return Path(mounts) / share
+    if os.name == "nt":
+        return Path("\\\\" + host + "\\" + share)
+    return Path("/Volumes") / share
+
+
 class App:
-    def __init__(self, host: str, token_file: str | None, dry: bool):
+    def __init__(self, host: str, token_file: str | None, dry: bool, mounts: str | None = None):
         self.base = f"http://{host}:8766"
         self.host = host
         self.dry = dry
-        self.token = Path(token_file or fr"\\{host}\config\printer_share\bridge_token.txt").read_text().strip()
+        self.mounts = mounts
+        self.token = Path(token_file or share_root(host, "config", mounts) / "printer_share" / "bridge_token.txt").read_text().strip()
 
     def call(self, method: str, path: str, body: dict | None = None, write: bool = False):
         if write and self.dry:
@@ -222,7 +237,7 @@ def do_import(folder: Path, app: App, only: set[str]):
               f"{sum(1 for r in recs if r['note'])} comments, {sum(1 for r in recs if r['fav'])} stars")
 
     if "prices" in only:
-        target = Path(fr"\\{app.host}\config\printer_share\filament_prices.json")
+        target = share_root(app.host, "config", app.mounts) / "printer_share" / "filament_prices.json"
         table = price_table(data["filament"])
         (folder / "filament_prices.json").write_text(json.dumps(table, ensure_ascii=False, indent=1), encoding="utf-8")
         if target.exists():
@@ -252,7 +267,7 @@ def do_import(folder: Path, app: App, only: set[str]):
             print(f"{tag}spools: {len(plan)} added")
 
     if "files" in only and (folder / "files").is_dir():
-        target = Path(fr"\\{app.host}\share\printer_files")
+        target = share_root(app.host, "share", app.mounts) / "printer_files"
         n = 0
         for f in (folder / "files").rglob("*"):
             if f.is_file():
@@ -275,13 +290,14 @@ def main():
     i.add_argument("folder", type=Path)
     i.add_argument("--host", required=True, help="the new Home Assistant's LAN address")
     i.add_argument("--token-file")
+    i.add_argument("--mounts", help="folder holding the mounted config and share shares (default: \\\\HOST on Windows, /Volumes on a Mac)")
     i.add_argument("--only", default="prints,prices,spools,files")
     i.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     if a.cmd == "export":
         export(a.url, a.out)
     else:
-        do_import(a.folder, App(a.host, a.token_file, a.dry_run), set(a.only.split(",")))
+        do_import(a.folder, App(a.host, a.token_file, a.dry_run, a.mounts), set(a.only.split(",")))
 
 
 if __name__ == "__main__":

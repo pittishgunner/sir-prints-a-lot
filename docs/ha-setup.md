@@ -233,6 +233,9 @@ actions:
 
 Clone this repository, copy `local.example.json` to `local.json` and fill it in.
 Then `tools/pshare/pshare.py` (comments, queue, spools from a Claude session),
-`bridge/install.ps1` (▶ prints through Bambu Studio) and
-`tools/mirror_print_files.ps1` (shared print files) work for your Home Assistant.
+the print bridge (▶ prints through Bambu Studio: `bridge/install.ps1` on Windows,
+`bridge/install_mac.sh` on a Mac, see `bridge/README.md`) and
+`tools/mirror_print_files.ps1` (shared print files, Windows) work for your Home Assistant.
+On a Mac, mount the `config` share in Finder (Go → Connect to Server →
+`smb://<HA address>/config`): the tools read the token from `/Volumes/config`.
 Moving from another printer app: `tools/import_app/import_app.py`.

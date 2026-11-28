@@ -37,7 +37,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageStat
 HERE = os.path.dirname(os.path.abspath(__file__))
 FRAMES = os.path.join(HERE, "frames")
 REFERENCE = os.path.join(FRAMES, "ref_empty.jpg")     # the original, never pruned
-CREATE_NO_WINDOW = 0x08000000
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0     # CREATE_NO_WINDOW (Windows only)
 
 W, H = 480, 270
 # Plate outline in the 1920x1080 frame of ref_empty.jpg.
@@ -142,7 +142,7 @@ def ask_claude(frame: str, claude_exe: str, model: str = "haiku", timeout: int =
         out = subprocess.run([claude_exe, "-p", "--model", model, "--permission-mode", "dontAsk",
                               "--allowedTools", "Read", "--no-session-persistence", prompt],
                              cwd=HERE, capture_output=True, text=True, timeout=timeout,
-                             encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
+                             encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
     except (OSError, subprocess.SubprocessError) as err:
         return {"empty": False, "reason": f"Claude check failed: {err}", "error": True}
     text = (out.stdout or "").strip()
@@ -172,7 +172,6 @@ def check(frame: str, claude_exe: str, model: str = "haiku") -> dict:
 
 
 if __name__ == "__main__":
-    exe = os.path.expanduser(r"~\.local\bin\claude.exe")
     for f in sys.argv[1:]:
         t0 = time.time()
         print(os.path.basename(f), json.dumps({"local_score": local_score(f), "secs": round(time.time() - t0, 1)}))

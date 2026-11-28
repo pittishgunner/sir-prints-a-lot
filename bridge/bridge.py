@@ -1,4 +1,4 @@
-"""Printer Share print bridge (Windows tray app).
+"""Printer Share print bridge (tray app on Windows, menu-bar app on macOS).
 
 Turns the "Print" button on the page's queue into a real print, via
 Bambu Studio on this PC (the printer stays in cloud mode; Studio signs the
@@ -7,9 +7,10 @@ print is sent, refused, started, finished or failed.
 
 Loop (every few seconds):
   GET  /api/bridge/next      heartbeat + the next requested print (claimed)
-  run studio_job.ps1         own Studio window: open -> slice -> read send dialog
+  run the Studio driver      own Studio window: open -> slice -> read send dialog
+                             (studio_job.ps1 on Windows, studio_mac.py on macOS)
   GET  /api/bridge/status    plate clear / printer idle, re-checked before Send
-  run studio_job.ps1 send    press Send; wait for the printer to start
+  run the driver's send      press Send; wait for the printer to start
   POST /api/bridge/report    each step, shown live on the page
   GET  /api/bridge/events    relayed to sessions with a short headless `claude -p`
   POST /api/bridge/thumb     a queued file's previews (plate_1.png + top_1.png), when /next lists it in want_thumbs
@@ -30,12 +31,15 @@ frames/ref_empty.jpg) a few seconds after the door closes and every 5 min;
 two empty answers in a row mark the plate clear. It never starts a print.
 
 Auth: the token the app writes to /config/printer_share/bridge_token.txt, read
-over Samba; the app accepts it only from the LAN.
+over Samba (local.json "token_file" / "shares" for other paths); the app
+accepts it only from the LAN.
 
-Autostart: scheduled task "Printer Share - print bridge" (install.ps1): at logon
-and every 5 min, base pythonw.exe + this file. A second copy exits at once
-(named mutex), so the 5-minute run only restarts it after a crash. Quit in the
-tray stays quit until the PC restarts. Log: bridge.log here.
+Autostart, Windows: scheduled task "Printer Share - print bridge" (install.ps1):
+at logon and every 5 min, base pythonw.exe + this file. A second copy exits at
+once (named mutex), so the 5-minute run only restarts it after a crash.
+macOS: LaunchAgent (install_mac.sh): at login, restarted after a crash (lock
+file instead of the mutex). Quit stays quit until the computer restarts.
+Log: bridge.log here.
 """
 
 import json
@@ -44,6 +48,8 @@ import logging.handlers
 import os
 import platform
 import queue
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -52,17 +58,21 @@ import urllib.error
 import urllib.request
 import webbrowser
 
+IS_WIN = os.name == "nt"
+IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
 VENV_SITE = os.path.join(HERE, ".venv", "Lib", "site-packages")
-if os.path.isdir(VENV_SITE):  # autostart uses the base pythonw (no console pop-up)
+if IS_WIN and os.path.isdir(VENV_SITE):  # autostart uses the base pythonw (no console pop-up); macOS runs the venv's python
     import site
     site.addsitedir(VENV_SITE)
 
-VERSION = "1.4"
+VERSION = "1.5"
 CONFIG_FILE = os.path.join(HERE, "config.json")
 STATE_FILE = os.path.join(HERE, "state.json")
 LOG_FILE = os.path.join(HERE, "bridge.log")
+LOCK_FILE = os.path.join(HERE, "bridge.lock")      # macOS single-instance lock
 MUTEX_NAME = "Local\\PrinterShareBridge"
+NO_WINDOW = 0x08000000 if IS_WIN else 0            # CREATE_NO_WINDOW: no console flashes on Windows
 
 
 def _local() -> dict:
@@ -76,15 +86,58 @@ def _local() -> dict:
 
 LOCAL = _local()
 HA_HOST = LOCAL.get("ha_host") or ""
+
+
+def share_path(share: str, *parts: str) -> str:
+    """A file on one of Home Assistant's Samba shares ("config", "share"):
+    local.json "shares" {"config": "/Volumes/config"} when set, else
+    \\\\ha_host\\<share> on Windows and /Volumes/<share> on a Mac (the share
+    mounted in Finder: Go -> Connect to Server -> smb://ha_host/<share>)."""
+    root = (LOCAL.get("shares") or {}).get(share)
+    if not root:
+        if IS_WIN:
+            if not HA_HOST:
+                return ""
+            root = "\\\\" + HA_HOST + "\\" + share
+        else:
+            root = "/Volumes/" + share
+    return os.path.join(root, *parts)
+
+
+def _mac_studio() -> str:
+    """Bambu Studio's program inside its .app bundle."""
+    for apps in ("/Applications", os.path.expanduser("~/Applications")):
+        for name in ("BambuStudio.app", "Bambu Studio.app"):
+            macos = os.path.join(apps, name, "Contents", "MacOS")
+            if os.path.isdir(macos):
+                exact = os.path.join(macos, "BambuStudio")
+                if os.path.isfile(exact):
+                    return exact
+                found = sorted(os.listdir(macos))
+                if found:
+                    return os.path.join(macos, found[0])
+    return "/Applications/BambuStudio.app/Contents/MacOS/BambuStudio"
+
+
+def _claude() -> str:
+    if IS_WIN:
+        return os.path.expanduser(r"~\.local\bin\claude.exe")
+    # launchd starts the bridge with a bare PATH: look in the usual places.
+    for path in ("~/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"):
+        if os.path.isfile(os.path.expanduser(path)):
+            return os.path.expanduser(path)
+    return shutil.which("claude") or "claude"
+
+
 DEFAULTS = {
     # From local.json unless config.json (same keys) says otherwise.
     "server": f"http://{HA_HOST}:8766" if HA_HOST else "",
     "public_url": LOCAL.get("public_url") or "",
-    "token_file": rf"\\{HA_HOST}\config\printer_share\bridge_token.txt" if HA_HOST else "",
-    "studio_exe": r"C:\Program Files\Bambu Studio\bambu-studio.exe",
+    "token_file": LOCAL.get("token_file") or share_path("config", "printer_share", "bridge_token.txt"),
+    "studio_exe": _mac_studio() if IS_MAC else r"C:\Program Files\Bambu Studio\bambu-studio.exe",
     "printer_name": LOCAL.get("printer_name") or "",     # the printer's name in Bambu Studio (a safety check)
-    "powershell": r"C:\Program Files\PowerShell\7\pwsh.exe",
-    "claude_exe": os.path.expanduser(r"~\.local\bin\claude.exe"),
+    "powershell": r"C:\Program Files\PowerShell\7\pwsh.exe",   # Windows only
+    "claude_exe": _claude(),
     "notify_cwd": LOCAL.get("notify_cwd") or os.path.expanduser("~"),   # where the notify `claude -p` runs
     "notify_model": "haiku",
     "notify_types": ["sent", "refused", "failed", "started", "finished", "cancelled"],
@@ -98,7 +151,6 @@ DEFAULTS = {
     "files_every_s": 600,
 }
 ACTIVE = {"running", "prepare", "pause", "init", "slicing"}
-CREATE_NO_WINDOW = 0x08000000
 
 log = logging.getLogger("bridge")
 
@@ -147,6 +199,13 @@ class Bridge:
         self.on_change()
 
     def _studio_version(self):
+        if not IS_WIN:
+            import plistlib   # Contents/MacOS/<exe> -> Contents/Info.plist
+            try:
+                with open(os.path.join(os.path.dirname(os.path.dirname(self.cfg["studio_exe"])), "Info.plist"), "rb") as f:
+                    return str(plistlib.load(f).get("CFBundleShortVersionString") or "?")
+            except (OSError, ValueError):
+                return "?"
         import winreg
         for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
             try:
@@ -197,18 +256,27 @@ class Bridge:
 
     # -------------------------------------------------------- Studio driver
     def studio(self, action, timeout, **kw):
-        """Runs studio_job.ps1; yields progress steps via callback, returns the final object."""
-        args = [self.cfg["powershell"] if os.path.exists(self.cfg["powershell"]) else "powershell",
-                "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                "-File", os.path.join(HERE, "studio_job.ps1"), "-Action", action,
-                "-StudioExe", self.cfg["studio_exe"], "-TimeoutSlice", str(self.cfg["slice_timeout_s"])]
-        if "file" in kw:
-            args += ["-File", kw["file"]]
-        if "pid" in kw:
-            args += ["-ProcessId", str(kw["pid"])]
+        """Runs the Studio driver (studio_job.ps1 / studio_mac.py, same JSON-lines
+        protocol); yields progress steps via callback, returns the final object."""
+        if IS_WIN:
+            args = [self.cfg["powershell"] if os.path.exists(self.cfg["powershell"]) else "powershell",
+                    "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", os.path.join(HERE, "studio_job.ps1"), "-Action", action,
+                    "-StudioExe", self.cfg["studio_exe"], "-TimeoutSlice", str(self.cfg["slice_timeout_s"])]
+            if "file" in kw:
+                args += ["-File", kw["file"]]
+            if "pid" in kw:
+                args += ["-ProcessId", str(kw["pid"])]
+        else:
+            args = [sys.executable, os.path.join(HERE, "studio_mac.py"), action,
+                    "--studio-exe", self.cfg["studio_exe"], "--timeout-slice", str(self.cfg["slice_timeout_s"])]
+            if "file" in kw:
+                args += ["--file", kw["file"]]
+            if "pid" in kw:
+                args += ["--pid", str(kw["pid"])]
         on_step = kw.get("on_step") or (lambda s: None)
         proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
+                                encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
         final, deadline = None, time.time() + timeout
         timer = threading.Timer(timeout, proc.kill)
         timer.start()
@@ -338,7 +406,7 @@ class Bridge:
                                       "--permission-mode", "dontAsk", "--allowedTools", "SendMessage ListAgents ToolSearch",
                                       "--no-session-persistence", prompt],
                                      cwd=self.cfg["notify_cwd"], capture_output=True, text=True, timeout=240,
-                                     encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW)
+                                     encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
                 answer = (out.stdout or out.stderr or "").strip()
                 log.info("Notified '%s' about %s %s: %s", ev["session"], ev.get("title"), ev.get("type"), answer[-200:])
                 ok = answer.endswith("DONE") or "NOT FOUND" in answer
@@ -534,9 +602,20 @@ def icon_image(color, dry):
 
 
 def single_instance() -> bool:
-    """A named mutex: False when another bridge already runs. (A localhost
-    port lock failed silently at logon on 2026-11-17, probably a port Windows
-    reserved at boot.)"""
+    """False when another bridge already runs. Windows: a named mutex (a
+    localhost port lock failed silently at logon on 2026-11-17, probably a port
+    Windows reserved at boot). macOS: an flock on bridge.lock, released by the
+    OS when the process ends, even after a crash."""
+    if not IS_WIN:
+        import fcntl
+        fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        globals()["_LOCK"] = fd     # keep it for the process lifetime
+        return True
     import ctypes
     k32 = ctypes.windll.kernel32
     k32.CreateMutexW.restype = ctypes.c_void_p
@@ -561,7 +640,19 @@ def main():
         raise
 
 
+def parse_boottime(text: str) -> float | None:
+    """`sysctl -n kern.boottime` -> epoch seconds ("{ sec = 1764320000, usec = 0 } Fri Nov 28 ...")."""
+    m = re.search(r"\bsec\s*=\s*(\d+)", text or "")
+    return float(m.group(1)) if m else None
+
+
 def booted_at() -> float:
+    if not IS_WIN:
+        try:
+            out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        return parse_boottime(out) or time.time()   # unknown: treat as just booted, so a quit doesn't stick forever
     import ctypes
     ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_ulonglong
     return time.time() - ctypes.windll.kernel32.GetTickCount64() / 1000
@@ -614,10 +705,10 @@ def run():
                              Item("Pause bridge", toggle_pause, checked=lambda _: b.paused),
                              Menu.SEPARATOR,
                              Item("Open Printer Share", lambda *_: webbrowser.open(b.cfg["public_url"])),
-                             Item("Open log", lambda *_: os.startfile(LOG_FILE)),
+                             Item("Open log", lambda *_: open_file(LOG_FILE)),
                              Item("Quit", quit_app)))
 
-    def refresh():
+    def _refresh():
         icon.icon = icon_image(COLORS.get(b.state, COLORS["starting"]), b.dry_run)
         icon.title = ("Print bridge: " + b.status_text)[:120]
         try:
@@ -625,8 +716,28 @@ def run():
         except Exception:  # noqa: BLE001
             pass
 
+    def refresh():
+        if IS_MAC:   # AppKit may only be touched on the main thread; the loops call this from theirs
+            from PyObjCTools import AppHelper
+            AppHelper.callAfter(_refresh)
+        else:
+            _refresh()
+
     b.on_change = refresh
+    if IS_MAC:
+        try:   # menu-bar icon only, no Dock icon ("accessory" app)
+            from AppKit import NSApplication
+            NSApplication.sharedApplication().setActivationPolicy_(1)
+        except Exception:  # noqa: BLE001
+            pass
     icon.run()
+
+
+def open_file(path):
+    if IS_WIN:
+        os.startfile(path)
+    else:
+        subprocess.Popen(["open", path])
 
 
 if __name__ == "__main__":

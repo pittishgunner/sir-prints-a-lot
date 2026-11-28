@@ -5,6 +5,9 @@ by driving **Bambu Studio on this PC**. The printer stays in cloud mode (Bambu
 Handy keeps working): Studio signs the print command itself, nothing is bypassed.
 It also tells the Claude session named on a queue item what happened to its print.
 
+Runs on **Windows** (tray icon, `install.ps1`) and **macOS** (menu-bar icon,
+`install_mac.sh`, bridge 1.5). See [On a Mac](#on-a-mac) for what differs there.
+
 ## How a print goes
 
 1. Someone presses ▶ on a queue item that has a `file` (a single-plate `.3mf` on
@@ -75,12 +78,14 @@ as `frames/check_<time>_<empty|not>.jpg` (last 40).
 
 | File | What |
 |---|---|
-| `bridge.py` | tray app: loop, job steps, notifications (pythonw, pystray) |
-| `studio_job.ps1` | Studio driver: `prepare` / `send` / `close` (JSON lines on stdout) |
+| `bridge.py` | tray / menu-bar app: loop, job steps, notifications (pystray) |
+| `studio_job.ps1` | Windows Studio driver: `prepare` / `send` / `close` (JSON lines on stdout) |
+| `uia.ps1` | Windows UI Automation helpers; clicks are posted to the control, the mouse doesn't move |
+| `studio_mac.py` | macOS Studio driver (Accessibility, pyobjc): same actions and output, plus `probe` |
 | `pc_files.py` | .3mf file list + previews for the app |
-| `uia.ps1` | UI Automation helpers; clicks are posted to the control, the mouse doesn't move |
-| `install.ps1` | creates `.venv` (pystray, Pillow), sets autostart, starts it |
-| `../local.json` | this PC's values: `ha_host`, `public_url`, `printer_name` (the printer's name in Studio), `file_roots`, `python`, `notify_cwd` (see `../local.example.json`) |
+| `install.ps1` | Windows: creates `.venv` (pystray, Pillow), sets autostart, starts it |
+| `install_mac.sh` | macOS: creates `.venv` (+ pyobjc), LaunchAgent, starts it |
+| `../local.json` | this PC's values: `ha_host`, `public_url`, `printer_name` (the printer's name in Studio), `file_roots`, `python`, `notify_cwd`; optional `token_file`, `shares` (see `../local.example.json`) |
 | `config.json` | optional overrides of `DEFAULTS` in bridge.py (git-ignored) |
 | `state.json` | dry run / paused / last relayed event |
 | `bridge.log` | log (rotating, 1 MB) |
@@ -103,7 +108,8 @@ amber dot = dry run.
 ## Auth
 
 `/api/bridge/*` accepts only the token in
-`\\<ha_host>\config\printer_share\bridge_token.txt` (the app creates it)
+`\\<ha_host>\config\printer_share\bridge_token.txt` (the app creates it; on a Mac
+`/Volumes/config/printer_share/bridge_token.txt`, or local.json `token_file`)
 and only from the LAN (requests through Cloudflare are refused).
 
 ## Needs
@@ -117,3 +123,39 @@ and only from the LAN (requests through Cloudflare are refused).
 
 Limitations: plate 1 only (one plate per queue item); Studio may change its UI
 in an update (the bridge then fails with what it saw and leaves nothing printed).
+
+## On a Mac
+
+Everything except the Studio driver is the same code: file list and previews,
+plate watch, Claude notifications, Dry run / Pause / Quit (menu-bar icon, no Dock
+icon). Differences:
+
+- **Install**: `local.json` with Mac paths (see `../local.example.json`), then
+  `bash bridge/install_mac.sh`. Needs Python 3.10+ (python.org or Homebrew).
+  Autostart is the LaunchAgent `~/Library/LaunchAgents/com.sirprintsalot.bridge.plist`:
+  at login, restarted after a crash, not after Quit. Restart it with
+  `launchctl kickstart -k gui/$(id -u)/com.sirprintsalot.bridge`; its own output
+  goes to `launchd.log`.
+- **Token**: mount Home Assistant's `config` share in Finder (Go → Connect to
+  Server → `smb://<ha_host>/config`, add it to Login Items so it comes back after
+  a restart), or copy `bridge_token.txt` and set `token_file`.
+- **▶ needs Accessibility**: allow the Python that `install_mac.sh` prints under
+  System Settings → Privacy & Security → Accessibility. `studio_mac.py` starts
+  its own Studio process (Studio's *single instance* preference must be off) and
+  presses Slice plate / Print plate / Send through Accessibility (AXPress; if a
+  control can't be pressed that way, a click is sent to that Studio process
+  only, the mouse doesn't move). It also finds Slice plate / Print plate in
+  Studio's menu bar if the buttons have no Accessibility name.
+- **Not tested on a real Mac yet** (2026-11-28). Before switching Dry run off, run
+  `.venv/bin/python studio_mac.py probe --file <a single-plate .3mf>`: it opens
+  its own Studio window and writes what Accessibility sees to `probe_<time>.txt`.
+  Then `probe --pid <that pid> --click "Slice plate"`, and after slicing
+  `--click "Print plate"`, then probe again to see the Send dialog (probe never
+  presses Send). If the names differ from the Windows ones (`Slice plate`,
+  `Print plate`, `Send print job`, `Send`, `Printer`), adjust `studio_mac.py`.
+  If Studio's own buttons don't show up at all, the driver needs another way
+  (e.g. recognising the text on screen); ▶ then fails with a clear message and
+  prints nothing.
+- **The Mac must be awake** for ▶, the file list and the plate watch, like the
+  PC. A MacBook that sleeps with the lid closed takes the bridge offline (the
+  page shows it).

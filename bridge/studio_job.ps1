@@ -139,7 +139,7 @@ switch ($Action) {
         if ($proc -and $proc.ProcessName -eq 'bambu-studio') { Stop-Process -Id $ProcessId -Force; Start-Sleep -Seconds 2 }
         # Studio keeps a project backup per process and deletes it only on a
         # normal exit; remove the one our killed window left behind.
-        Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Tempamboo_model') -Directory -ErrorAction SilentlyContinue |
+        Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Temp\bamboo_model') -Directory -ErrorAction SilentlyContinue |
             ForEach-Object { Get-ChildItem $_.FullName -Directory -Filter "*#$ProcessId#*" -ErrorAction SilentlyContinue } |
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
         Out-Json @{ ok = $true }

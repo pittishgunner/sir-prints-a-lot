@@ -1,6 +1,6 @@
 # Offline tests against a throwaway MariaDB: never the live app or its data.
 #
-#   .\tests\run_tests.ps1            run tests/test_auth.py, test_ledger.py, test_nozzles.py, test_swaps.py, test_projects.py, test_previews.py, test_eta.py, test_import.py
+#   .\tests\run_tests.ps1            run tests/test_auth.py, test_ledger.py, test_nozzles.py, test_swaps.py, test_projects.py, test_previews.py, test_eta.py, test_import.py, test_bridge_mac.py
 #   .\tests\run_tests.ps1 -Preview   serve the login/account pages on http://127.0.0.1:8799 instead
 #
 # Uses the MariaDB install on this PC only for its programs: a separate
@@ -39,7 +39,7 @@ try {
         & "$Venv\Scripts\python.exe" (Join-Path $Here 'preview.py')
     } else {
         $code = 0
-        foreach ($t in 'test_auth.py', 'test_ledger.py', 'test_nozzles.py', 'test_swaps.py', 'test_projects.py', 'test_previews.py', 'test_eta.py', 'test_import.py') {
+        foreach ($t in 'test_auth.py', 'test_ledger.py', 'test_nozzles.py', 'test_swaps.py', 'test_projects.py', 'test_previews.py', 'test_eta.py', 'test_import.py', 'test_bridge_mac.py') {
             "### $t"
             & "$Venv\Scripts\python.exe" (Join-Path $Here $t)
             if ($LASTEXITCODE -ne 0) { $code = 1 }

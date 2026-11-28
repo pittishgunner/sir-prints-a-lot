@@ -19,7 +19,7 @@ repository's URL, then install **Sir prints-a-lot**. What it needs around it
 
 - `printer_share/`: the Home Assistant app (one version for everyone: bump
   `printer_share/config.yaml`'s version, push, and every install sees the update)
-- `bridge/`: optional PC helper that sends queued prints through Bambu Studio
+- `bridge/`: optional helper on a Windows PC or Mac that sends queued prints through Bambu Studio
 - `tools/pshare/`: CLI for Claude sessions (comments, queue, spools, nozzles)
 - `tools/import_app/`: bring the data of another printer app over
 - `tools/mirror_print_files.ps1`: shared print files from the PC

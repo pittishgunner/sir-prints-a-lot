@@ -31,12 +31,12 @@ in LAN-only mode (not started; see "Later").
 | `printer_share/app/swaps.py` | Swap questions (2.3): page box under the AMS, phone pushes with answer buttons, nozzle "swapped to N2?" |
 | `printer_share/app/history.py` | Print history (local recorder + Bambu Cloud), costs, filament report, `sensor.printer_history`, imports (2.6) |
 | `printer_share/app/www/` | index (app.js, drawer.*, charts.*), login, account (account.*), PWA files |
-| `bridge/` | Print bridge on a Windows PC (tray app; opens Bambu Studio, slices, sends; camera plate check). See `bridge/README.md` |
+| `bridge/` | Print bridge on a Windows PC or a Mac (tray / menu-bar app; opens Bambu Studio, slices, sends; camera plate check). Studio drivers: `studio_job.ps1` (Windows UI Automation), `studio_mac.py` (macOS Accessibility, not yet tested on a Mac). See `bridge/README.md` |
 | `tools/pshare/pshare.py` | CLI for Claude sessions: comments, queue, spools, nozzles, swap questions (token, LAN only, never prints) |
 | `tools/import_app/import_app.py` | Export another printer app's data, import it into a fresh install (2.6) |
 | `tools/mirror_print_files.ps1` | Mirrors a PC folder's *.3mf/*.stl to the HA share for downloads |
 | `docs/ha-setup.md` | Everything an install needs around the app in HA (integration, MariaDB, helpers, camera, automations) |
-| `tests/` | `run_tests.ps1` (throwaway MariaDB on :3399), `test_auth.py`, `test_ledger.py` (spool ledger), `test_nozzles.py`, `test_swaps.py`, `test_projects.py`, `test_eta.py`, `test_previews.py`, `test_import.py`, `preview.py` |
+| `tests/` | `run_tests.ps1` (throwaway MariaDB on :3399), `test_auth.py`, `test_ledger.py` (spool ledger), `test_nozzles.py`, `test_swaps.py`, `test_projects.py`, `test_eta.py`, `test_previews.py`, `test_import.py`, `test_bridge_mac.py` (bridge on macOS, no DB), `preview.py` |
 
 ## Working rules
 

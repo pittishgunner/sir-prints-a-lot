@@ -1,8 +1,9 @@
 """pshare: change Printer Share data (MariaDB) from this PC, for Claude sessions.
 
 Talks to the app on the LAN (http://HA_HOST:8766) with the token in
-\\\\HA_HOST\\config\\printer_share\\bridge_token.txt. HA_HOST = --host HOST, else
-ha_host in the repo's local.json (git-ignored, see local.example.json). Prints JSON.
+\\\\HA_HOST\\config\\printer_share\\bridge_token.txt (a Mac: /Volumes/config/...;
+local.json "token_file" or "shares" for another place). HA_HOST = --host HOST,
+else ha_host in the repo's local.json (git-ignored, see local.example.json). Prints JSON.
 Never presses print: printing stays the owner's decision (the API refuses).
 
   pshare.py prints [--days N] [--all]          past prints with ids (newest first)
@@ -57,10 +58,18 @@ ISO times need a zone: 2026-11-17T20:15+02:00 or ...Z.
 
 import argparse
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+
+def _local() -> dict:
+    try:
+        return json.loads((Path(__file__).resolve().parents[2] / "local.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
 
 
 def _ha_host() -> str:
@@ -70,15 +79,25 @@ def _ha_host() -> str:
         host = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
         del sys.argv[i:i + 2]
         return host
-    try:
-        return json.loads((Path(__file__).resolve().parents[2] / "local.json").read_text(encoding="utf-8"))["ha_host"]
-    except (OSError, ValueError, KeyError):
-        return ""
+    return LOCAL.get("ha_host") or ""
 
 
+def token_file(host: str, local: dict) -> str:
+    """local.json "token_file", else the token on HA's config share: local.json
+    "shares"."config" if set, else \\\\host\\config (Windows) or /Volumes/config
+    (a Mac, the share mounted in Finder)."""
+    if local.get("token_file"):
+        return local["token_file"]
+    root = (local.get("shares") or {}).get("config")
+    if not root:
+        root = "\\\\" + host + "\\config" if os.name == "nt" else "/Volumes/config"
+    return os.path.join(root, "printer_share", "bridge_token.txt")
+
+
+LOCAL = _local()
 HA_HOST = _ha_host()
 BASE = f"http://{HA_HOST}:8766"
-TOKEN_FILE = rf"\\{HA_HOST}\config\printer_share\bridge_token.txt"
+TOKEN_FILE = token_file(HA_HOST, LOCAL)
 
 
 def call(method: str, path: str, body: dict | None = None):

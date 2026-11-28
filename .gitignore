@@ -6,6 +6,9 @@ bridge/.venv/
 bridge/frames/
 bridge/bridge.log*
 bridge/state.json
+bridge/bridge.lock
+bridge/launchd.log
+bridge/probe_*.txt
 tests/.scratch/
 # this PC's own values (see local.example.json)
 local.json
