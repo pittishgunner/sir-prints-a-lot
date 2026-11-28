@@ -167,6 +167,7 @@ async def http_tests():
     app.router.add_get("/login", server.login_page)
     app.router.add_get("/manifest.webmanifest", server.manifest)
     app.router.add_post("/api/admin/import/print", server.admin_import_print)
+    app.router.add_get(r"/{name:video-(?:rtc|stream)\.js}", server.player_js)
     TOK = {"X-Bridge-Token": "T" * 64}
     c = TestClient(TestServer(app))
     await c.start_server()
@@ -177,7 +178,17 @@ async def http_tests():
     body = {"source": "https://old.example", "print": recs[0]["print"], "photo": base64.b64encode(b"\xff\xd8" + b"x" * 2_000_000).decode()}
     r = await c.post("/api/admin/import/print", json=body)
     check(r.status in (401, 403) and not hist.got, f"import without the token refused ({r.status})")
+    r = await c.get("/video-stream.js", allow_redirects=False)
+    check(r.status in (302, 401), f"camera player needs a login, as before ({r.status})")
     await c.post("/login", data={"username": "alex", "password": "pw-123456789"}, allow_redirects=False)
+    # 2.6.1: served from www/ (no go2rtc running here); go2rtc 1.9.15 never served them with allow_paths set.
+    r = await c.get("/video-stream.js")
+    js = await r.text()
+    check(r.status == 200 and r.content_type == "application/javascript" and "./video-rtc.js" in js,
+          "video-stream.js served by the app itself")
+    r = await c.get("/video-rtc.js")
+    check(r.status == 200 and "class VideoRTC" in await r.text() and r.headers.get("Cache-Control") == "no-cache",
+          "video-rtc.js served by the app, no-cache")
     r = await c.post("/api/admin/import/print", json=body)
     check(r.status in (401, 403) and not hist.got, f"a logged-in admin can't import either, token only ({r.status})")
     r = await c.post("/api/admin/import/print", json=body, headers=TOK)

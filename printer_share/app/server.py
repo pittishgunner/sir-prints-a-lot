@@ -50,7 +50,7 @@ queue's details use.
   /api/file/PATH    download one shared file
   /api/ws           the printer camera (MSE/HLS only), proxied to go2rtc
   /api/hls/...      HLS segments for Safari/iOS, proxied to go2rtc
-  /video-*.js       go2rtc's player scripts
+  /video-*.js       go2rtc's player scripts (shipped in www/, 2.6.1)
 
 Camera: this app's go2rtc is the ONLY thing that connects to the printer's
 camera. It re-streams over RTSP on the host loopback (rtsp://127.0.0.1:18556/
@@ -58,7 +58,7 @@ printer, host network), and Home Assistant's dashboards use a Generic Camera
 reading that, so the printer serves one connection however many people watch.
 (HA's own go2rtc can't be tapped: its API isn't reachable from apps and it
 doesn't publish the camera under its entity name.) The go2rtc API listens on
-127.0.0.1 only and is limited to the player paths.
+127.0.0.1 only and is limited to the stream paths (WebSocket, HLS).
 """
 
 import asyncio
@@ -1592,21 +1592,14 @@ async def thumb(request: web.Request) -> web.Response:
 
 # ---------------------------------------------------------------- video
 
-PLAYER_JS: dict[str, bytes] = {}
-
-
 async def player_js(request: web.Request) -> web.Response:
-    name = request.match_info["name"]
-    if name not in PLAYER_JS:
-        try:
-            async with request.app["http"].get(f"{GO2RTC}/{name}") as resp:
-                if resp.status != 200:
-                    raise web.HTTPServiceUnavailable(text="player not ready")
-                PLAYER_JS[name] = await resp.read()
-        except aiohttp.ClientError:
-            raise web.HTTPServiceUnavailable(text="player not ready")
-    return web.Response(body=PLAYER_JS[name], content_type="application/javascript",
-                        headers={"Cache-Control": "no-cache"})
+    """go2rtc's player scripts, shipped in www/ (copied from www/ of the go2rtc
+    version in the Dockerfile, MIT). go2rtc 1.9.15 serves its static files only through one
+    handler at "/", which allow_paths drops (listing the script paths there does
+    nothing), so asking go2rtc for them gave 404 -> "player not ready" (2.6.1).
+    video-stream.js imports ./video-rtc.js unversioned: no-cache, not immutable."""
+    return web.FileResponse(WWW / request.match_info["name"], headers={
+        "Content-Type": "application/javascript", "Cache-Control": "no-cache"})
 
 
 async def ws_proxy(request: web.Request) -> web.WebSocketResponse:
@@ -1679,8 +1672,7 @@ async def run_go2rtc(app: web.Application):
         "api": {
             "listen": f"127.0.0.1:{GO2RTC_PORT}",
             "allow_paths": ["/api/ws", "/api/hls/playlist.m3u8", "/api/hls/segment.ts",
-                            "/api/hls/init.mp4", "/api/hls/segment.m4s",
-                            "/video-rtc.js", "/video-stream.js"],
+                            "/api/hls/init.mp4", "/api/hls/segment.m4s"],
         },
         "rtsp": {"listen": RTSP_OUT},
         "webrtc": {"listen": ""},
