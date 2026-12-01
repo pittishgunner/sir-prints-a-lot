@@ -19,7 +19,7 @@ looked up later. Everyone logged in sees them in the Filament drawer (/api/filam
                             "discount": 9.56, "price": 10.77,         # what the line cost (order currency)
                             "gift": false, "refill": false,
                             "spools": ["S26"],                        # filament lines: the spools (S..)
-                            "nozzles": ["N2"], "note"}]}]}            # hotend lines: the nozzles (N..)
+                            "nozzles": ["N2"], "note"}]}]}            # hotend lines: the nozzles (N..), a kit may hold several
 
 Anything bought can be a line: the printer and AMS, hotends, plates, tools, spare parts. The
 price history (page) lists every product, filament or not.
@@ -136,8 +136,7 @@ def clean_line(raw: dict, i: int) -> dict:
     noz = [str(x).strip().upper() for x in noz]
     if any(not re.fullmatch(r"N\d+", x) for x in noz):
         raise ValueError(f"line {i + 1}: nozzles must be nozzle ids (N2, ...)")
-    if len(noz) > qty:
-        raise ValueError(f"line {i + 1}: {len(noz)} nozzles for qty {qty}")
+    # No count check against qty: one kit (qty 1) can hold several hotends.
     if noz:
         line["nozzles"] = noz
     extra = {k: v for k, v in raw.items() if k not in line and k not in (*LINE_TEXT, "kind", "qty", "kg", "list",

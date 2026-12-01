@@ -91,6 +91,10 @@ refused(lambda: od.op({"op": "add", **{**ORDER, "lines": [{"product": "x", "pric
         "unknown spool refused")
 refused(lambda: od.op({"op": "add", **{**ORDER, "lines": [{"product": "x", "price": 1, "nozzles": ["N7"]}]}}), KeyError,
         "unknown nozzle refused")
+nozzles.op({"op": "add", "size": "0.2"})                                                       # N2
+from orders import clean_line  # noqa: E402
+check(clean_line({"kind": "hotend", "product": "Kit 0.2 + 0.6", "qty": 1, "price": 36.59, "nozzles": "N1, N2"}, 0)["nozzles"] == ["N1", "N2"],
+      "a kit (qty 1) may hold several nozzles")
 refused(lambda: od.op({"op": "add", **{**ORDER, "lines": [{"product": "x", "price": 1, "spools": ["S1", "S1"], "qty": 2}]}}),
         ValueError, "a spool listed twice refused")
 check(od.orders() == [], "nothing stored after refusals")

@@ -71,6 +71,7 @@ in LAN-only mode (not started; see "Later").
 
 Newest first. Another install (e.g. a friend's, updated from this same repository) reads this after an update to see what changed and what to set up on its side. Its own choices (which dashboard cards, which phone) stay its own.
 
+- **2.8.2**: an order line may link more nozzles than its quantity (a hotend kit). After updating: nothing to do.
 - **2.8.1**: orders whose invoice is for the full amount and whose discount came off at payment (total = before, paid = after) add up, and the Orders card lists that discount after the total. After updating: nothing to do.
 - **2.8.0**: orders (`orders.py`, schema v8, created by itself on start): every purchase with its lines and prices (filament, the printer, hotends, accessories), shown to everyone logged in in the Filament drawer (Orders, Past prices); `pshare.py orders` / `order add|set|arrived|delete`. After updating:
   - optional: record your past orders with `pshare.py order add <file.json>` (fields in `orders.py`'s docstring; no names, addresses or phones), linking the spools you already have (`"spools": ["S9", ...]`) or `--make-spools` for new ones;
