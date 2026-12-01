@@ -27,8 +27,8 @@ log = logging.getLogger("printer_share.db")
 DB_NAME = "printer_share"
 DB_USER = "printer_share"
 CREDS_FILE = Path("/data/db.json")
-SCHEMA_VERSION = 7              # 2: users, sessions, audit (2.0.0); 3: spool ledger (2.1.0); 4: nozzles (2.2.0); 5: swap checks (2.3.0)
-                                # 6: projects (2.4.0); 7: plate washes (2.7.0)
+SCHEMA_VERSION = 8              # 2: users, sessions, audit (2.0.0); 3: spool ledger (2.1.0); 4: nozzles (2.2.0); 5: swap checks (2.3.0)
+                                # 6: projects (2.4.0); 7: plate washes (2.7.0); 8: orders (2.8.0)
 
 TS = "updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"
 SCHEMA = [
@@ -102,6 +102,17 @@ SCHEMA = [
         kind VARCHAR(12) NOT NULL, layer INT NULL, code VARCHAR(255) NULL, text VARCHAR(500) NULL,
         adhesion TINYINT NOT NULL DEFAULT 0, early TINYINT NOT NULL DEFAULT 0, job_start VARCHAR(40) NULL, {TS},
         KEY (at))""",
+    # Orders (2.8, orders.py): what was bought, from whom, when and for how much (amounts in the
+    # order's currency, rate = install currency per 1 of it). No names / addresses / phones.
+    f"""CREATE TABLE IF NOT EXISTS orders (id VARCHAR(16) PRIMARY KEY, pos INT NOT NULL, shop VARCHAR(80) NOT NULL,
+        order_no VARCHAR(80) NULL, placed VARCHAR(40) NOT NULL, arrived VARCHAR(40) NULL, status VARCHAR(12) NOT NULL,
+        currency VARCHAR(8) NULL, rate DOUBLE NULL, subtotal DOUBLE NULL, shipping DOUBLE NULL, vat DOUBLE NULL,
+        credit DOUBLE NULL, total DOUBLE NULL, paid DOUBLE NULL, note TEXT NULL, extra LONGTEXT NULL, {TS})""",
+    f"""CREATE TABLE IF NOT EXISTS order_lines (order_id VARCHAR(16) NOT NULL, idx INT NOT NULL, kind VARCHAR(16) NOT NULL,
+        product VARCHAR(160) NOT NULL, variant VARCHAR(160) NULL, sku VARCHAR(40) NULL, qty INT NOT NULL,
+        kg DOUBLE NULL, list_price DOUBLE NULL, discount DOUBLE NULL, price DOUBLE NOT NULL,
+        gift TINYINT NOT NULL DEFAULT 0, note VARCHAR(255) NULL, spools VARCHAR(500) NULL, extra LONGTEXT NULL, {TS},
+        PRIMARY KEY (order_id, idx))""",
     # AMS RFID readings over time (one row per change).
     """CREATE TABLE IF NOT EXISTS ams_readings (id BIGINT AUTO_INCREMENT PRIMARY KEY, at DATETIME NOT NULL,
         slot VARCHAR(8) NOT NULL, spool_id VARCHAR(16) NULL, remain INT NULL, rfid VARCHAR(64) NULL,

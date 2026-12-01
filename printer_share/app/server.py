@@ -13,7 +13,8 @@ What a logged-in user can reach:
   /api/status       a fixed list of printer fields read from Home Assistant
   /api/cover        the current print's cover image
   /api/history      print history and statistics (see history.py)
-  /api/filament     filament stock, spending and usage per product (Filament drawer)
+  /api/filament     filament stock, spending and usage per product (Filament drawer), and the
+                    orders with every line and price (2.8, orders.py: "orders" {orders, prices})
   POST /api/note    set/clear the comment on a past print (see stores.py)
   POST /api/run     delete/restore a past run (hidden from the list, costs kept)
   /api/queue        "Up next" list (GET; POST changes it), see stores.py
@@ -31,7 +32,7 @@ What a logged-in user can reach:
   POST /api/swap    answer a swap question {id, answer} (spools.manage; swaps.py). The open
                     questions are in /api/status as "swaps" for people who may answer them
   /api/admin/...    Claude sessions via tools/pshare (token, LAN only): queue with
-                    file/session, spools (GET/POST), nozzles (GET/POST), swaps (GET/POST), prints,
+                    file/session, spools (GET/POST), nozzles (GET/POST), swaps (GET/POST), orders (GET/POST), prints,
                     import/print (one print from another printer app, tools/import_app), plate (GET: washes,
                     status, reminders; POST {op: wash, at?, note?, plate?} | {op: delete, id}). The same token also
                     opens every other /api/ endpoint (except pressing print).
@@ -856,6 +857,26 @@ async def admin_nozzles_post(request: web.Request) -> web.Response:
     return web.json_response(out)
 
 
+async def admin_orders_get(request: web.Request) -> web.Response:
+    hist = request.app["history"]
+    return web.json_response(await asyncio.to_thread(hist.orders.page, hist.prices.currency or ""),
+                             headers={"Cache-Control": "no-store"})
+
+
+async def admin_orders_post(request: web.Request) -> web.Response:
+    """Orders (2.8): see orders.Orders.op (add, set, arrived, delete). Token only (pshare)."""
+    body = await json_body(request)
+    hist = request.app["history"]
+    try:
+        out = await asyncio.to_thread(hist.orders.op, body, str(body.get("by") or "claude")[:20])
+    except KeyError as err:
+        raise web.HTTPNotFound(text=str(err).strip("'"))
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    await audit(request, f"order {body.get('op')}", "; ".join(out["lines"])[:500])
+    return web.json_response(out)
+
+
 async def spool_left(request: web.Request, body: dict | None = None) -> web.Response:
     """Set a spool's grams left (e.g. after weighing it): {"spool": "S2", "left": 510, "note"?}.
     Stored as a correction in its ledger (history.set_spool_left)."""
@@ -1466,6 +1487,7 @@ async def filament(request: web.Request) -> web.Response:
     await hist.refresh_spools(trays)
     await hist.refresh_nozzles()
     report = hist.filament_report(hist.entries(), [t for t in trays if not t.get("empty")])
+    report["orders"] = await asyncio.to_thread(hist.orders.page, report.get("currency") or "")
     return web.json_response(report, headers={"Cache-Control": "no-store"})
 
 
@@ -1836,6 +1858,8 @@ def main():
     app.router.add_post("/api/admin/spools", admin_spools_post)
     app.router.add_get("/api/admin/nozzles", admin_nozzles_get)
     app.router.add_post("/api/admin/nozzles", admin_nozzles_post)
+    app.router.add_get("/api/admin/orders", admin_orders_get)
+    app.router.add_post("/api/admin/orders", admin_orders_post)
     app.router.add_get("/api/queue", queue_get)
     app.router.add_post("/api/queue", queue_op)
     app.router.add_post("/api/plate", plate)

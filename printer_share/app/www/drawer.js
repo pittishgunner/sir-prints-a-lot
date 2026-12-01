@@ -371,7 +371,7 @@ async function load() {
         // Deleted runs are hidden from the history, but their filament was used.
         const used = [...entries, ...(hist.deleted_entries || [])];
         body.replaceChildren(...[overview(r, used), stock(r), spoolsCard(r), nozzlesCard(r), dailyChart(used), share(used), spending(r),
-                                 priceList(r), topPrints(entries), records(entries), weekdays(entries),
+                                 ordersCard(r), pastPrices(r), priceList(r), topPrints(entries), records(entries), weekdays(entries),
                                  E('div', 'fd-note', 'Grams come from Bambu Cloud (planned per slot); failed prints count by how far they got, unless the grams were set by hand. '
                                      + 'Energy is what the printer\'s smart plug measured during each print.')].filter(Boolean));
         loadedAt = Date.now();
@@ -585,4 +585,99 @@ function nozzleRow(n) {
                  ...(n.installs || []).map(x => `On: ${day(x.from)} – ${x.to ? day(x.to) : 'now'}`)].filter(Boolean).join('\n');
     row.append(size, nm, rt, sub);
     return row;
+}
+
+// ---------------------------------------------------------------- orders (2.8)
+
+const SYM = {EUR: '€', USD: '$', GBP: '£'};
+const cash = (v, cur) => v === null || v === undefined || isNaN(v) ? '—'
+    : SYM[cur] ? `${SYM[cur]}${Number(v).toFixed(2)}` : cur ? `${Number(v).toFixed(2)}${NB}${cur}` : money(v);
+const KIND_LABEL = {filament: 'Filament', printer: 'Printer', hotend: 'Hotend', accessory: 'Accessory', part: 'Part', other: 'Other'};
+
+function orderRow(o) {
+    const d = E('details', 'fd-order');
+    const s = E('summary');
+    const nm = E('span', 't');
+    nm.append(E('b', '', o.shop), ' ', E('small', '', day(o.placed)));
+    const st = E('span', 'fd-badge' + (o.status === 'arrived' ? '' : ' idle'),
+                 o.status === 'arrived' ? `arrived ${day(o.arrived)}` : o.status === 'cancelled' ? 'cancelled' : 'on the way');
+    nm.appendChild(st);
+    const paid = o.charged;
+    const rt = E('span', 'rt', cash(paid, o.currency));
+    if (o.rate) rt.appendChild(E('small', '', money(o.paid_local)));
+    s.append(nm, rt);
+    d.appendChild(s);
+
+    const t = E('table', 'fd-table fd-olines');
+    const head = E('tr');
+    for (const h of ['Item', 'Qty', 'Each', 'Line', 'Landed']) head.appendChild(E('th', '', h));
+    t.appendChild(head);
+    for (const x of o.lines) {
+        const tr = E('tr');
+        const td = E('td');
+        td.append(short(x.product));
+        if (x.kind !== 'filament') td.append(' ', E('span', 'fd-badge idle', KIND_LABEL[x.kind] || x.kind));
+        if (x.gift) td.append(' ', E('span', 'fd-badge', 'gift'));
+        if (x.refill) td.append(' ', E('span', 'fd-badge idle', 'refill'));
+        const subl = [x.variant, (x.spools || []).join(' '), (x.nozzles || []).join(' '), x.note].filter(Boolean).join(' · ');
+        if (subl) td.append(E('br'), E('small', '', subl));
+        const each = E('td', '', cash(x.each, o.currency));
+        if (x.list !== undefined && x.list !== null && x.list > x.price) {
+            each.append(E('br'), E('small', 'fd-was', cash(x.list / x.qty, o.currency)));
+        }
+        const landed = E('td', '', money(x.landed));
+        if (x.landed_per_kg) landed.append(E('br'), E('small', '', `${money(x.landed_per_kg)}/kg`));
+        tr.append(td, E('td', '', String(x.qty)), each, E('td', '', cash(x.price, o.currency)), landed);
+        t.appendChild(tr);
+    }
+    d.appendChild(t);
+
+    const sum = E('div', 'fd-osum');
+    const add = (label, v, neg) => {
+        if (v === null || v === undefined) return;
+        const r = E('div');
+        r.append(E('span', '', label), E('span', '', (neg && v ? '−' : '') + cash(v, o.currency)));
+        sum.appendChild(r);
+    };
+    add('Subtotal', o.subtotal);
+    add('Discount', o.discount, true);
+    add('Shipping', o.shipping);
+    add('Credit', o.credit, true);
+    add(`VAT${o.vat_rate ? ` ${o.vat_rate}%` : ''}${o.vat_included === false ? '' : ' (included)'}`, o.vat);
+    add('Total', o.total);
+    if (o.paid !== undefined && o.paid !== o.total) add('Paid', o.paid);
+    d.appendChild(sum);
+    const facts = [o.order_no ? `Order ${o.order_no}` : null, `placed ${new Date(o.placed).toLocaleString([], o.placed.length > 10
+                       ? {day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit'} : {day: 'numeric', month: 'short', year: 'numeric'})}`,
+                   o.rate ? `1 ${o.currency} = ${o.rate} ${CUR}${o.rate_note ? ` (${o.rate_note})` : ''}` : null,
+                   `${o.pieces} item${o.pieces === 1 ? '' : 's'}${o.kg ? ` · ${o.kg} kg filament` : ''}`, o.note].filter(Boolean);
+    d.appendChild(E('div', 'fd-note', facts.join(' · ')));
+    for (const w of o.warnings || []) d.appendChild(E('div', 'fd-note fd-warn', `Doesn't add up: ${w}`));
+    return d;
+}
+
+function ordersCard(r) {
+    const list = (r.orders && r.orders.orders) || [];
+    if (!list.length) return null;
+    const box = E('div');
+    for (const o of list) box.appendChild(orderRow(o));
+    return card(`Orders · ${list.length}`, box, E('div', 'fd-note',
+        `Prices as on the receipt, in the shop's currency. Landed = the line's share of what was paid in the end (shipping and credits spread by price), in ${CUR}.`));
+}
+
+function pastPrices(r) {
+    const list = (r.orders && r.orders.prices) || [];
+    if (!list.length) return null;
+    const box = E('div', 'fd-list');
+    for (const p of list) {
+        const b = p.buys[0];
+        const row = E('div');
+        const t = E('span', 't', short(p.product));
+        t.title = p.buys.map(x => `${day(x.placed)} ${x.shop}: ${cash(x.each, x.currency)}${x.list_each ? ` (list ${cash(x.list_each, x.currency)})` : ''}`
+                                  + ` = ${money(x.landed_each)} landed${x.qty > 1 ? ` · ×${x.qty}` : ''}`).join('\n');
+        const older = p.buys.slice(1, 3).map(x => `${cash(x.each, x.currency)} ${day(x.placed)}`).join(' · ');
+        row.append(t, E('small', '', older ? `before: ${older}` : `${b.shop} · ${day(b.placed)}`), E('b', '', cash(b.each, b.currency)));
+        box.appendChild(row);
+    }
+    return card('Past prices', box, E('div', 'fd-note', 'What one piece cost in the latest order (hover for every order). Gifts are left out.'));
 }

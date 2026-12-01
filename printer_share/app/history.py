@@ -56,6 +56,7 @@ import stores
 from db import to_dt, to_iso
 from stores import Deleted, Events, Notes, Queue, norm, Favourites, Spools, Ledger, Nozzles, Projects
 from prices import PriceTable, color6
+from orders import Orders
 
 log =logging.getLogger("printer_share.history")
 
@@ -172,6 +173,8 @@ class History:
         # Every nozzle and which one was on the printer when (2.2).
         self.nozzles = Nozzles()
         self.nozzle_info: dict = {}
+        # What was bought, when and for how much (2.8, orders.py); arriving updates spools + price table.
+        self.orders = Orders(self.spools, self.prices.path, self.nozzles)
         # The printer's smart plug energy meter (kWh, ever increasing).
         self.energy_entity = (options.get("energy_entity") or "sensor.3d_printer_plug_energy").strip()
         THUMBS.mkdir(parents=True, exist_ok=True)
@@ -343,6 +346,7 @@ class History:
             "favourites.json": self.favs.load(), "queue.json": self.queue.load(),
             "events.json": self.events.load(), "spools.json": self.spools.load(), "ledger.json": self.ledger.load(),
             "nozzles.json": self.nozzles.load(), "projects.json": self.projects.load(),
+            "orders.json": self.orders.load(),
         }
         try:
             EXPORT_DIR.mkdir(parents=True, exist_ok=True)

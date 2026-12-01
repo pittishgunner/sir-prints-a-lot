@@ -47,6 +47,18 @@ Never presses print: printing stays the owner's decision (the API refuses).
   pshare.py nozzle set N2 key=value ...        size, type, flow, bought, shop, note, state (ok|retired)
   pshare.py nozzle retire N2 [--at ISO]        worn out / broken
 
+  pshare.py orders [O4]                        orders (newest first) with every line, landed prices and checks,
+                                               and the price history per product; O4 = that order only
+  pshare.py order add FILE.json [--make-spools]  record an order from a JSON file (fields: orders.py docstring;
+                                               never names/addresses/phones); --make-spools creates the
+                                               missing spools of its filament lines (on order, or sealed)
+  pshare.py order set O4 key=value ...         change order fields (shop, order_no, placed, arrived, status,
+                                               currency, rate, subtotal, shipping, vat, credit, total, paid, note)
+  pshare.py order set O4 --file FILE.json      replace fields/lines from a JSON file
+  pshare.py order arrived O4 [--at YYYY-MM-DD] parcel here: its on-order spools become sealed and its
+                                               filament_prices.json purchases ("order": "O4") arrived
+  pshare.py order delete O4                    remove an order recorded by mistake (its spools stay)
+
   pshare.py swaps                              open swap questions (what the app decided on its own about
                                                spools/nozzles; also on the page and pushed to the phone)
   pshare.py swap c12 ok|S21|storage|empty|dismiss   answer one: ok = the label matches / in storage,
@@ -162,6 +174,10 @@ def main(argv=None):
     sub.add_parser("nozzles")
     p = sub.add_parser("nozzle"); p.add_argument("op", choices=["add", "install", "undo", "set", "retire"])
     p.add_argument("args", nargs="*"); p.add_argument("--from", dest="from_"); p.add_argument("--at")
+    p = sub.add_parser("orders"); p.add_argument("id", nargs="?")
+    p = sub.add_parser("order"); p.add_argument("op", choices=["add", "set", "arrived", "delete"])
+    p.add_argument("args", nargs="*"); p.add_argument("--at"); p.add_argument("--file")
+    p.add_argument("--make-spools", action="store_true")
     sub.add_parser("swaps")
     p = sub.add_parser("swap"); p.add_argument("id"); p.add_argument("answer")
     p = sub.add_parser("plate"); p.add_argument("op", nargs="?", choices=["washed", "delete"]); p.add_argument("id", nargs="?")
@@ -256,6 +272,36 @@ def main(argv=None):
                 sys.exit("usage: spool dismiss A3")
             body["slot"] = x[0]
         out(call("POST", "/api/admin/spools", body))
+    elif a.cmd == "orders":
+        d = call("GET", "/api/admin/orders")
+        if a.id:
+            o = next((x for x in d["orders"] if x["id"] == a.id.upper()), None)
+            if not o:
+                sys.exit(f"no order {a.id}")
+            out(o)
+        else:
+            out(d)
+    elif a.cmd == "order":
+        x = a.args
+        if a.op == "add":
+            if len(x) != 1:
+                sys.exit("usage: order add FILE.json [--make-spools]")
+            body = json.loads(Path(x[0]).read_text(encoding="utf-8"))
+            body.update(op="add", make_spools=a.make_spools)
+        elif a.op == "set":
+            if not x or (len(x) == 1 and not a.file):
+                sys.exit("usage: order set O4 key=value ... | order set O4 --file FILE.json")
+            body = json.loads(Path(a.file).read_text(encoding="utf-8")) if a.file else {}
+            body.update(kv_pairs(x[1:]), op="set", order=x[0])
+        elif a.op == "arrived":
+            if len(x) != 1:
+                sys.exit("usage: order arrived O4 [--at YYYY-MM-DD]")
+            body = {"op": "arrived", "order": x[0], "at": a.at}
+        else:
+            if len(x) != 1:
+                sys.exit("usage: order delete O4")
+            body = {"op": "delete", "order": x[0]}
+        out(call("POST", "/api/admin/orders", body))
     elif a.cmd == "nozzles":
         out(call("GET", "/api/admin/nozzles"))
     elif a.cmd == "nozzle":

@@ -52,14 +52,14 @@ def ago(**kw) -> str:
 
 print("== schema v7")
 DB = dbmod._setup(SVC)
-check(DB.kv_get("schema_version") == 7 == dbmod.SCHEMA_VERSION, "fresh database is v7")
+check(DB.kv_get("schema_version") == dbmod.SCHEMA_VERSION >= 7, "fresh database is the current schema (v7+)")
 tables = DB.call(lambda cur: (cur.execute("SHOW TABLES"), {r[0] for r in cur.fetchall()})[1])
 check({"plate_washes", "plate_events"} <= tables, "plate_washes + plate_events exist")
 DB.call(lambda cur: (cur.execute("DROP TABLE plate_washes"), cur.execute("DROP TABLE plate_events")))
 DB.kv_set("schema_version", 6)
 DB = dbmod._setup(SVC)
 tables = DB.call(lambda cur: (cur.execute("SHOW TABLES"), {r[0] for r in cur.fetchall()})[1])
-check(DB.kv_get("schema_version") == 7 and {"plate_washes", "plate_events"} <= tables, "2.6 database (v6) gets the plate tables")
+check(DB.kv_get("schema_version") == dbmod.SCHEMA_VERSION and {"plate_washes", "plate_events"} <= tables, "2.6 database (v6) gets the plate tables")
 
 import stores  # noqa: E402
 stores.use(DB)
