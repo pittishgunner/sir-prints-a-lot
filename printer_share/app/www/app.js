@@ -125,6 +125,19 @@ function renderSteps(s) {
     $('substage').textContent = ACTIVE.includes(st) ? nice(s.current_stage || '') : '';
 }
 
+// The AMS colour is #RRGGBBAA. AA below ~F0 = translucent filament; Bambu sends clear
+// (e.g. PETG Translucent) as #00000000, black with no alpha, so that gets a pale glass tint.
+function filamentLook(raw) {
+    const m = /^#([0-9a-f]{6})([0-9a-f]{2})?/i.exec(raw || '');
+    if (!m) return {color: '#888888', clear: false};
+    const a = m[2] ? parseInt(m[2], 16) : 255;
+    if (a >= 0xf0) return {color: `#${m[1]}`, clear: false};
+    const rgb = m[1].toLowerCase();
+    // No tint (or black with no alpha): show it as frosted clear.
+    const color = a < 0x20 || rgb === '000000' ? '#dce6ee' : `#${rgb}`;
+    return {color, clear: true, alpha: String(Math.max(0.28, Math.min(0.6, a / 255)).toFixed(2))};
+}
+
 // pct: the spool's ledger % (Printer Share's own count); without a known
 // spool the AMS reading (RFID) is drawn, else a "?".
 function spoolSvg(t, pct = null) {
@@ -139,12 +152,23 @@ function spoolSvg(t, pct = null) {
     rect(2, 2, 50, 6, {rx: 3, fill: '#3a3b41'});
     rect(2, 54, 50, 6, {rx: 3, fill: '#3a3b41'});
     rect(9, 9, 36, 44, {rx: 4, fill: '#2a2b30'});
-    const color = /^#[0-9a-f]{6}/i.test(t.color || '') ? t.color.slice(0, 7) : '#888888';
+    const fil = filamentLook(t.color);
+    const color = fil.color;
     const r = pct !== null && pct !== undefined ? pct : num(t.remain);
     if (!t.empty) {
         if (r !== null && r >= 0) {
             const h = Math.max(3, Math.round(44 * Math.min(100, r) / 100));
-            rect(9, 53 - h, 36, h, {rx: 4, fill: color});
+            if (fil.clear) {
+                // Translucent filament: the core shows through a glassy fill with an outline
+                // and a light streak, so it doesn't read as black (the AMS sends #00000000).
+                rect(23, 53 - h, 8, h, {fill: '#15161a'});
+                rect(9, 53 - h, 36, h, {rx: 4, fill: color, opacity: fil.alpha});
+                rect(9.5, 53.5 - h, 35, h - 1, {rx: 4, fill: 'none', stroke: color, 'stroke-opacity': '.85'});
+                if (h > 12) {
+                    rect(13, 56 - h, 4, h - 6, {rx: 2, fill: '#fff', opacity: '.35'});
+                    rect(37, 56 - h, 2, h - 6, {rx: 1, fill: '#fff', opacity: '.18'});
+                }
+            } else rect(9, 53 - h, 36, h, {rx: 4, fill: color});
         } else {
             // No RFID: amount unknown, dashed outline with a "?"
             rect(9, 9, 36, 44, {rx: 4, fill: color, opacity: '.45'});
