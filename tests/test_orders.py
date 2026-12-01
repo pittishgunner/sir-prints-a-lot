@@ -115,7 +115,18 @@ refused(lambda: od.op({"op": "add", **{**ORDER, "order_no": "EN2", "lines": [{"p
 print("== checks / view / price history")
 w = checks({**o, "subtotal": 70})
 check(len(w) == 2 and "subtotal says 70.00" in w[0], f"lines vs subtotal and total mismatch reported {w}")
-check(checks({**o, "lines": [{**o["lines"][0], "price": 11}] + o["lines"][1:], "subtotal": None, "total": None}) ==
+LEY = {"vat_included": False, "subtotal": 3463.16, "vat": 727.26, "total": 4190.42, "discount": 548.13, "paid": 3642.29,
+       "lines": [{"kind": "printer", "product": "P2S", "qty": 1, "price": 3150.0}, {"kind": "filament", "product": "x", "qty": 1, "kg": 1, "price": 313.16}]}
+check(checks(LEY) == [], "invoice for the full amount, discount at payment: adds up")
+check(checks({**LEY, "paid": 4190.42}) == ["total - discount - credit = 3642.29, paid says 4190.42"], "wrong paid after a discount reported")
+check(checks({**LEY, "total": 3642.29}) == [], "discount already in the total, paid = total: adds up")
+lv = view({**LEY, "shop": "L", "placed": "2026-11-12"}, "lei")
+check(lv["discount_after_total"] and lv["charged"] == 3642.29 and abs(lv["lines"][0]["landed"] - round(3150 * 3642.29 / 3463.16, 2)) < 0.011,
+      "view: discount after the total, landed spreads VAT and the discount over the lines")
+check(not view({**LEY, "shop": "L", "placed": "2026-11-12", "total": 3642.29}, "lei")["discount_after_total"], "discount in the total: not after")
+check(checks({**LEY, "total": None}) == [], "no total: paid checked against subtotal + VAT - discount")
+check(len(checks({**LEY, "total": 4000})) >= 1, "a total that fits neither way reported")
+check(checks({**o, "lines": [{**o["lines"][0], "price": 11}] + o["lines"][1:], "subtotal": None, "total": None, "paid": None}) ==
       ["Bambu Lab PLA Basic Black: 20.33 - 9.56 != 11.00"], "line list - discount != price reported")
 v = view({**o, "paid": 30.735, "shipping": None}, "lei")       # paid half: shipping/credit spread by price
 l0 = v["lines"][0]

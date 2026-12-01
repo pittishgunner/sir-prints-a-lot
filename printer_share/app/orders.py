@@ -194,14 +194,27 @@ def checks(o: dict) -> list[str]:
     lines_sum = round(sum(x.get("price") or 0 for x in o["lines"]), 2)
     if o.get("subtotal") is not None and abs(lines_sum - o["subtotal"]) > TOLERANCE:
         out.append(f"lines add up to {lines_sum:.2f}, subtotal says {o['subtotal']:.2f}")
+    # A discount / credit is either in the total (shops' "Grand total") or taken off after it
+    # (an invoice for the full amount, a discount at payment): then paid = total - discount - credit.
+    base = o.get("subtotal") if o.get("subtotal") is not None else lines_sum
+    gross = base + (o.get("shipping") or 0) + (0 if o.get("vat_included", True) else o.get("vat") or 0)
+    off = (o.get("discount") or 0) + (o.get("credit") or 0)
+    near = lambda a, b: abs(round(a, 2) - b) <= TOLERANCE  # noqa: E731
+    vat = "" if o.get("vat_included", True) else " + VAT"
     if o.get("total") is not None:
-        base = o.get("subtotal") if o.get("subtotal") is not None else lines_sum
-        expect = base - (o.get("discount") or 0) + (o.get("shipping") or 0) - (o.get("credit") or 0)
-        if not o.get("vat_included", True):
-            expect += o.get("vat") or 0
-        if abs(round(expect, 2) - o["total"]) > TOLERANCE:
-            out.append(f"subtotal - discount + shipping - credit{'' if o.get('vat_included', True) else ' + VAT'} "
-                       f"= {expect:.2f}, total says {o['total']:.2f}")
+        if near(gross - off, o["total"]):
+            after = 0.0                     # the discount is already in the total
+        elif near(gross, o["total"]):
+            after = off                     # taken off after the total
+        else:
+            after = 0.0
+            out.append(f"subtotal + shipping{vat}{' - discount - credit' if off else ''} = {gross - off:.2f}, "
+                       f"total says {o['total']:.2f}")
+        if o.get("paid") is not None and not near(o["total"] - after, o["paid"]):
+            out.append(f"total{' - discount - credit' if after else ''} = {o['total'] - after:.2f}, "
+                       f"paid says {o['paid']:.2f}")
+    elif o.get("paid") is not None and not near(gross - off, o["paid"]):
+        out.append(f"subtotal + shipping{vat} - discount - credit = {gross - off:.2f}, paid says {o['paid']:.2f}")
     for x in o["lines"]:
         if x.get("list") is not None and x.get("discount") is not None and \
                 abs(x["list"] - x["discount"] - x["price"]) > TOLERANCE:
@@ -225,7 +238,11 @@ def view(o: dict, currency: str = "") -> dict:
                       "local": round((x.get("price") or 0) * rate, 2), "landed": round(landed, 2),
                       "landed_per_kg": round(landed / kg, 2) if kg and not x.get("gift") else None,
                       "kg_total": round(kg, 3)})
-    return {**o, "lines": lines, "local_currency": currency, "charged": round(paid, 2),
+    base = o.get("subtotal") if o.get("subtotal") is not None else lines_sum
+    gross = base + (o.get("shipping") or 0) + (0 if o.get("vat_included", True) else o.get("vat") or 0)
+    after = bool(o.get("total") is not None and (o.get("discount") or o.get("credit"))
+                 and abs(round(gross, 2) - o["total"]) <= TOLERANCE)
+    return {**o, "lines": lines, "local_currency": currency, "charged": round(paid, 2), "discount_after_total": after,
             "paid_local": round(paid * rate, 2),
             "kg": round(sum(x["kg_total"] for x in lines if x["kind"] == "filament"), 3),
             "pieces": sum(x["qty"] for x in lines), "warnings": checks(o)}

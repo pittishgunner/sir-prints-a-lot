@@ -639,12 +639,14 @@ function orderRow(o) {
         r.append(E('span', '', label), E('span', '', (neg && v ? '−' : '') + cash(v, o.currency)));
         sum.appendChild(r);
     };
+    const late = o.discount_after_total;      // invoice for the full amount, discount at payment
     add('Subtotal', o.subtotal);
-    add('Discount', o.discount, true);
+    if (!late) add('Discount', o.discount, true);
     add('Shipping', o.shipping);
-    add('Credit', o.credit, true);
+    if (!late) add('Credit', o.credit, true);
     add(`VAT${o.vat_rate ? ` ${o.vat_rate}%` : ''}${o.vat_included === false ? '' : ' (included)'}`, o.vat);
     add('Total', o.total);
+    if (late) { add('Discount', o.discount, true); add('Credit', o.credit, true); }
     if (o.paid !== undefined && o.paid !== o.total) add('Paid', o.paid);
     d.appendChild(sum);
     const facts = [o.order_no ? `Order ${o.order_no}` : null, `placed ${new Date(o.placed).toLocaleString([], o.placed.length > 10
