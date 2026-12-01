@@ -130,3 +130,33 @@ body.fd-lock { overflow: hidden; }
 .fd-osum div { display: flex; justify-content: space-between; gap: 16px; }
 .fd-osum div:last-child { color: var(--text); font-weight: 500; }
 .fd-warn { color: var(--warn); }
+
+/* Tabs (2.9) */
+.fd-tabs { flex: none; display: flex; gap: 4px; padding: 8px 16px 0; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
+.fd-tabs::-webkit-scrollbar { display: none; }
+.fd-tabs button { flex: none; border: 0; background: none; color: var(--muted); font: inherit; font-size: 14px; font-weight: 500;
+                  padding: 8px 12px 10px; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.fd-tabs button:hover { color: var(--text); }
+.fd-tabs button.on { color: var(--text); border-bottom-color: var(--green); }
+.fd-pane { display: flex; flex-direction: column; gap: 12px; }
+.fd-pane[hidden] { display: none; }
+
+/* Chips that jump to a row in another tab, and the row they land on */
+.fd-link { display: inline; text-align: left; border: 0; background: none; padding: 0; font: inherit; color: inherit; cursor: pointer;
+           text-decoration: underline dotted; text-underline-offset: 3px; text-decoration-color: var(--muted); }
+.fd-link:hover, .fd-link:focus-visible { color: var(--green2); text-decoration-color: currentColor; outline: none; }
+.nm .fd-link, .fd-ids .fd-link { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 6px; margin-left: 6px;
+           background: var(--card3); color: var(--text); text-decoration: none; vertical-align: 1px; }
+.nm .fd-link:first-child { margin-left: 0; }
+.fd-ids { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.fd-ids .fd-link { margin-left: 0; }
+.nm .fd-link:hover, .fd-ids .fd-link:hover { background: var(--greenbg); color: var(--green2); }
+@keyframes fd-hit { 0%, 30% { background: var(--greenbg); box-shadow: 0 0 0 2px var(--green); } 100% { background: transparent; box-shadow: 0 0 0 2px transparent; } }
+.fd-hit { animation: fd-hit 2.6s ease-out; border-radius: 8px; }
+tr.fd-hit td { animation: fd-hit 2.6s ease-out; }
+.fd-gear .fd-nz { font-size: 11px; }
+details.fd-onorder summary { cursor: pointer; list-style: none; }
+details.fd-onorder summary::-webkit-details-marker { display: none; }
+details.fd-onorder summary::before { content: '▸ '; }
+details.fd-onorder[open] summary::before { content: '▾ '; }
+.fd-spool .sub span.fd-wrap { white-space: normal; }

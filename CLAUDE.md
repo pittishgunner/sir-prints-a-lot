@@ -32,7 +32,7 @@ in LAN-only mode (not started; see "Later").
 | `printer_share/app/orders.py` | Orders (2.8): every purchase with its lines (filament, printer, hotends, accessories), prices, VAT, shipping, rate; landed prices, price history; arrival seals spools + updates the price table |
 | `printer_share/app/swaps.py` | Swap questions (2.3): page box under the AMS, phone pushes with answer buttons, nozzle "swapped to N2?" |
 | `printer_share/app/history.py` | Print history (local recorder + Bambu Cloud), costs, filament report, `sensor.printer_history`, imports (2.6) |
-| `printer_share/app/www/` | index (app.js, drawer.*, charts.*), login, account (account.*), PWA files |
+| `printer_share/app/www/` | index (app.js, drawer.* = the tabbed Filament / Costs / Orders / Accessories drawer, charts.*), login, account (account.*), PWA files |
 | `bridge/` | Print bridge on a Windows PC or a Mac (tray / menu-bar app; opens Bambu Studio, slices, sends; camera plate check). Studio drivers: `studio_job.ps1` (Windows UI Automation), `studio_mac.py` (macOS Accessibility, not yet tested on a Mac). See `bridge/README.md` |
 | `tools/pshare/pshare.py` | CLI for Claude sessions: comments, queue, spools, nozzles, swap questions, plate washes (token, LAN only, never prints) |
 | `tools/import_app/import_app.py` | Export another printer app's data, import it into a fresh install (2.6) |
@@ -71,6 +71,7 @@ in LAN-only mode (not started; see "Later").
 
 Newest first. Another install (e.g. a friend's, updated from this same repository) reads this after an update to see what changed and what to set up on its side. Its own choices (which dashboard cards, which phone) stay its own.
 
+- **2.9.0**: the Filament drawer is split into tabs: Filament (stock, spools, usage), Costs (overview, chart, spending, price per kg, prints), Orders (orders, past prices) and Accessories (nozzles, printer and other non-filament purchases). Each tab has its own link (`#filament`, `#costs`, `#orders`, `#accessories`); chips jump between tabs and flash the row (spool ↔ order line, nozzle ↔ order line, product ↔ stock / past prices, shop → its orders). After updating: nothing to do (dashboard links to `#filament` keep working).
 - **2.8.2**: an order line may link more nozzles than its quantity (a hotend kit). After updating: nothing to do.
 - **2.8.1**: orders whose invoice is for the full amount and whose discount came off at payment (total = before, paid = after) add up, and the Orders card lists that discount after the total. After updating: nothing to do.
 - **2.8.0**: orders (`orders.py`, schema v8, created by itself on start): every purchase with its lines and prices (filament, the printer, hotends, accessories), shown to everyone logged in in the Filament drawer (Orders, Past prices); `pshare.py orders` / `order add|set|arrived|delete`. After updating:
