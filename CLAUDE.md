@@ -59,9 +59,26 @@ in LAN-only mode (not started; see "Later").
 
 ## Release
 
-1. Bump `version` in `printer_share/config.yaml`, run `.\tests\run_tests.ps1`, commit, push to `main`.
-2. Each HA: Settings → Apps → Check for updates → Sir prints-a-lot → Update (Claude: `ha_manage_app` `check_updates`, then `update` the installed slug from `ha_get_app`). Then read the app log (`ha_get_logs` source `supervisor`).
-3. Check the page (login page 200, `/api/me` 401 without a session) and, where a bridge runs, that `bridge/bridge.log` has no poll errors.
+1. Bump `version` in `printer_share/config.yaml` and **add its entry at the top of "Versions" below, in the same commit** (every release, also a one-line fix): what changed, and what an install has to do after updating, or "nothing to do". Write it for any household: option names, helper ids and steps, never this household's values (addresses, entity prefixes, phone services, names).
+2. Run `.\tests\run_tests.ps1`, commit, push to `main`.
+3. Each HA: Settings → Apps → Check for updates → Sir prints-a-lot → Update (Claude: `ha_manage_app` `check_updates`, then `update` the installed slug from `ha_get_app`). Then read the app log (`ha_get_logs` source `supervisor`).
+4. Check the page (login page 200, `/api/me` 401 without a session) and, where a bridge runs, that `bridge/bridge.log` has no poll errors.
+5. Then do the "after updating" steps of every version between the one that install had and the new one, with that install's own ids from its `CLAUDE.local.md`. They change the owner's Home Assistant (helpers, dashboards), so ask the owner first, back up a dashboard before editing it, and skip what they don't want.
+
+## Versions
+
+Newest first. Another install (e.g. a friend's, updated from this same repository) reads this after an update to see what changed and what to set up on its side. Its own choices (which dashboard cards, which phone) stay its own.
+
+- **2.7.2**: translucent filament (AMS colour with alpha, e.g. clear PETG `#00000000`) draws see-through on the AMS card instead of black. After updating: nothing to do.
+- **2.7.1**: the Up next header wraps under the title on phones. After updating: nothing to do.
+- **2.7.0**: plate washes and wash reminders (`plate.py`, schema v7, created by itself on start). After updating:
+  - optional: create the helper **Button** "Printer plate washed" → `input_button.printer_plate_washed` (other id: option `plate_washed_entity`); each press records a wash. The page's "Plate washed" button and `pshare.py plate washed` work without it;
+  - record the last wash once: `pshare.py plate washed --at <ISO with zone>` (or press the page button right after a wash). Until one is recorded nothing is ever due;
+  - options `plate_wash_hours` / `plate_wash_plates` (default 20 / 10, a guess) appear in the Configuration tab; the reminders are pushed through `notify_service` (unset = page only);
+  - optional: show `sensor.printer_plate` (state = print hours since the wash; `plates`, `due`, `due_reason` attributes) and the button on a dashboard.
+- **2.6.1**: go2rtc's camera player scripts ship with the app (fixes "player not ready"). After updating: nothing to do.
+- **Print bridge 1.5**: the bridge runs on a Mac too (`bridge/README.md`). After updating: on a PC, nothing to do; pull the repository where the bridge runs.
+- **2.6.0**: first version from this public repository; per-install options (`site_name`, `public_url`, entity options), imports from another printer app (`tools/import_app`). After updating from a local copy: follow `docs/ha-setup.md`.
 
 ## Auth (2.0)
 
