@@ -1706,3 +1706,108 @@ class Nozzles(JsonFile):
         for line in lines:
             log.info("Nozzles (%s): %s", by, line)
         return {"ok": True, **out, "lines": lines}
+
+
+class Washes:
+    """Plate washes and plate events (2.7, plate.py): plain rows, read straight from MariaDB.
+
+    wash  {"id": "W3", "at": "<ISO>", "by", "note", "plate"}       plate None = the only plate
+    event {"id", "at", "kind": "pause"|"failed", "layer", "code", "text", "adhesion", "early", "job_start"}
+    """
+
+    MAX_NOTE = 255
+
+    @staticmethod
+    def _when(value) -> str:
+        """ISO time with a zone -> UTC ISO; None/"" = now. Times in the future are refused."""
+        if not value:
+            return now_iso()
+        try:
+            dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError("at must be an ISO time, e.g. 2026-12-01T02:05+02:00")
+        if dt.tzinfo is None:
+            raise ValueError("at needs a time zone (e.g. +02:00 or Z)")
+        if dt.timestamp() > time.time() + 300:
+            raise ValueError("at is in the future")
+        return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+    @staticmethod
+    def wash_id(value) -> int:
+        s = str(value or "").strip().upper().removeprefix("W")
+        if not s.isdigit():
+            raise KeyError(f"no wash {value or '?'}")
+        return int(s)
+
+    def add(self, at=None, by: str = "page", note: str | None = None, plate: str | None = None) -> dict:
+        from db import to_dt
+        at = self._when(at)
+        note = (str(note or "").strip()[:self.MAX_NOTE]) or None
+        plate = (str(plate or "").strip()[:40]) or None
+
+        def q(cur):
+            cur.execute("INSERT INTO plate_washes (at, by_who, note, plate) VALUES (%s, %s, %s, %s)",
+                        (to_dt(at), str(by or "")[:60] or None, note, plate))
+            return cur.lastrowid
+        wid = DB.call(q)
+        log.info("Plate washed at %s (W%s) by %s", at, wid, by)
+        return {"id": f"W{wid}", "at": at, "by": by, "note": note, "plate": plate}
+
+    def delete(self, wash) -> dict:
+        wid = self.wash_id(wash)
+        row = next((w for w in self.washes(limit=None) if w["id"] == f"W{wid}"), None)
+        if row is None:
+            raise KeyError(f"no wash W{wid}")
+        DB.call(lambda cur: cur.execute("DELETE FROM plate_washes WHERE id=%s", (wid,)))
+        log.info("Plate wash W%s (%s) deleted", wid, row["at"])
+        return row
+
+    def washes(self, limit: int | None = 20, plate: str | None = None) -> list[dict]:
+        """Newest first."""
+        from db import to_iso
+
+        def q(cur):
+            sql = "SELECT id, at, by_who, note, plate FROM plate_washes"
+            args: list = []
+            if plate is not None:
+                sql += " WHERE plate <=> %s"
+                args.append(plate or None)
+            sql += " ORDER BY at DESC, id DESC" + (f" LIMIT {int(limit)}" if limit else "")
+            cur.execute(sql, args)
+            return [{"id": f"W{r[0]}", "at": to_iso(r[1]), "by": r[2], "note": r[3], "plate": r[4]} for r in cur.fetchall()]
+        return DB.call(q)
+
+    def last(self, plate: str | None = None) -> dict | None:
+        rows = self.washes(limit=1, plate=plate or "")
+        return rows[0] if rows else None
+
+    def add_event(self, kind: str, layer: int | None, code: str | None, text: str | None, adhesion: bool, early: bool,
+                  job_start: str | None, at: str | None = None) -> dict:
+        from db import to_dt
+        at = at or now_iso()
+        ev = {"at": at, "kind": kind, "layer": layer, "code": (code or "")[:255] or None, "text": (text or "")[:500] or None,
+              "adhesion": bool(adhesion), "early": bool(early), "job_start": job_start}
+
+        def q(cur):
+            cur.execute("INSERT INTO plate_events (at, kind, layer, code, text, adhesion, early, job_start) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                        (to_dt(at), kind, layer, ev["code"], ev["text"], int(ev["adhesion"]), int(ev["early"]), job_start))
+            return cur.lastrowid
+        ev["id"] = DB.call(q)
+        log.info("Plate event: %s at layer %s%s%s", kind, layer, " (adhesion)" if adhesion else "", f" {code}" if code else "")
+        return ev
+
+    def events(self, since: str | None = None) -> list[dict]:
+        """Oldest first; since = ISO (after it), None = all."""
+        from db import to_dt, to_iso
+
+        def q(cur):
+            sql = "SELECT id, at, kind, layer, code, text, adhesion, early, job_start FROM plate_events"
+            args = []
+            if since:
+                sql += " WHERE at > %s"         # an event in the same second as the wash came before it
+                args.append(to_dt(since))
+            cur.execute(sql + " ORDER BY at, id", args)
+            return [{"id": r[0], "at": to_iso(r[1]), "kind": r[2], "layer": r[3], "code": r[4], "text": r[5],
+                     "adhesion": bool(r[6]), "early": bool(r[7]), "job_start": r[8]} for r in cur.fetchall()]
+        return DB.call(q)

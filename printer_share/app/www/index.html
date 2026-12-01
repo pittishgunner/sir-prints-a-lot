@@ -304,6 +304,11 @@
   .plate[hidden] { display: none; }
   .plate.dirty { color: var(--warn); }
   .plate .btn { padding: 4px 10px; }
+  /* Plate washes (2.7): "Plate washed 12 h / 4 plates ago", amber when due. */
+  .wash { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 500; color: var(--muted); }
+  .wash[hidden] { display: none; }
+  .wash.due { color: var(--warn); font-weight: 600; }
+  .wash .btn { padding: 4px 10px; }
   .qlist { display: grid; gap: 4px; }
   /* Rows have one fixed height so drag-and-drop can move them by whole rows. */
   .q { display: grid; grid-template-columns: 26px 72px minmax(0, 1fr) auto auto; gap: 10px; align-items: center; background: var(--card2);
@@ -534,7 +539,7 @@
   </div>
 
   <div class="card upnext" id="upnext">
-    <h3><span>Up next <em id="q-count"></em></span><span class="qhead"><button class="qauto" id="q-auto" type="button" hidden></button><span class="qbridge" id="q-bridge"></span><span class="plate" id="plate" hidden></span></span></h3>
+    <h3><span>Up next <em id="q-count"></em></span><span class="qhead"><button class="qauto" id="q-auto" type="button" hidden></button><span class="qbridge" id="q-bridge"></span><span class="plate" id="plate" hidden></span><span class="wash" id="wash" hidden></span></span></h3>
     <div class="qautobar" id="q-autobar" hidden></div>
     <div class="qlist" id="qlist"></div>
     <form class="qadd" id="qadd" autocomplete="off">

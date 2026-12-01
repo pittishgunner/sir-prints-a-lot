@@ -48,12 +48,12 @@ tables = lambda: DB.call(lambda cur: (cur.execute("SHOW TABLES"), {r[0] for r in
 # ---------------------------------------------------------------- schema
 print("== schema v6")
 DB = dbmod._setup(SVC)
-check(DB.kv_get("schema_version") == dbmod.SCHEMA_VERSION == 6, "fresh database is schema 6")
+check(DB.kv_get("schema_version") == dbmod.SCHEMA_VERSION >= 6, "fresh database is the current schema (6+)")
 check({"projects", "print_projects"} <= tables(), "fresh database has projects + print_projects")
 DB.call(lambda cur: (cur.execute("DROP TABLE projects"), cur.execute("DROP TABLE print_projects")))
 DB.kv_set("schema_version", 5)
 DB = dbmod._setup(SVC)
-check({"projects", "print_projects"} <= tables() and DB.kv_get("schema_version") == 6, "2.3 database (v5) gets the project tables")
+check({"projects", "print_projects"} <= tables() and DB.kv_get("schema_version") == dbmod.SCHEMA_VERSION, "2.3 database (v5) gets the project tables")
 
 import stores  # noqa: E402
 stores.use(DB)

@@ -53,6 +53,11 @@ Never presses print: printing stays the owner's decision (the API refuses).
                                                S21 = the label says S21 (its RFID tag moves to it)
   pshare.py swap nz yes|no                     the nozzle question ("did you swap to N2?")
 
+  pshare.py plate                              plate wash status: last wash, plates / print hours / failed and
+                                               paused prints since, due + why, recent washes, reminders sent
+  pshare.py plate washed [--at ISO] [--note T] the plate was washed (default now)
+  pshare.py plate delete W3                    remove a wash recorded by mistake (or a test)
+
 ISO times need a zone: 2026-11-17T20:15+02:00 or ...Z.
 """
 
@@ -159,6 +164,8 @@ def main(argv=None):
     p.add_argument("args", nargs="*"); p.add_argument("--from", dest="from_"); p.add_argument("--at")
     sub.add_parser("swaps")
     p = sub.add_parser("swap"); p.add_argument("id"); p.add_argument("answer")
+    p = sub.add_parser("plate"); p.add_argument("op", nargs="?", choices=["washed", "delete"]); p.add_argument("id", nargs="?")
+    p.add_argument("--at"); p.add_argument("--note"); p.add_argument("--plate")
     a = ap.parse_args(argv)
 
     if a.cmd == "prints":
@@ -282,6 +289,22 @@ def main(argv=None):
         out(call("GET", "/api/admin/swaps"))
     elif a.cmd == "swap":
         out(call("POST", "/api/admin/swaps", {"id": a.id, "answer": a.answer}))
+    elif a.cmd == "plate":
+        if a.op == "washed":
+            if a.id:
+                sys.exit('usage: plate washed [--at ISO] [--note "..."]')
+            body = {"op": "wash", "at": a.at, "note": a.note, "plate": a.plate}
+        elif a.op == "delete":
+            if not a.id:
+                sys.exit("usage: plate delete W3 (ids: pshare.py plate)")
+            body = {"op": "delete", "id": a.id}
+        else:
+            d = call("GET", "/api/admin/plate")
+            out({k: d.get(k) for k in ("wash", "since", "due", "reasons", "limits", "washes", "events", "reminders",
+                                       "button", "notify", "early_layers")})
+            return
+        d = call("POST", "/api/admin/plate", body)
+        out({k: d.get(k) for k in ("changed", "wash", "since", "due", "reasons")})
 
 
 if __name__ == "__main__":

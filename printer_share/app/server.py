@@ -18,6 +18,8 @@ What a logged-in user can reach:
   POST /api/run     delete/restore a past run (hidden from the list, costs kept)
   /api/queue        "Up next" list (GET; POST changes it), see stores.py
   POST /api/plate   mark the build plate cleared / not cleared (HA helper)
+  POST /api/plate/wash  the plate was washed just now {note?} (perm print; plate.py). The wash
+                    status ("Plate washed X h / N plates ago", due) is in /api/status as "plate_wash"
   POST /api/autostart  auto-start switch on/off, cancel a countdown (see autostart_* below)
   /api/bridge/...   the print bridge on the PC (token, LAN only), see bridge_* below
   POST /api/fav     star / unstar a past print
@@ -30,7 +32,8 @@ What a logged-in user can reach:
                     questions are in /api/status as "swaps" for people who may answer them
   /api/admin/...    Claude sessions via tools/pshare (token, LAN only): queue with
                     file/session, spools (GET/POST), nozzles (GET/POST), swaps (GET/POST), prints,
-                    import/print (one print from another printer app, tools/import_app). The same token also
+                    import/print (one print from another printer app, tools/import_app), plate (GET: washes,
+                    status, reminders; POST {op: wash, at?, note?, plate?} | {op: delete, id}). The same token also
                     opens every other /api/ endpoint (except pressing print).
 Data lives in MariaDB (db.py), read-only JSON copies in /config/printer_share/export.
 
@@ -86,6 +89,7 @@ import stores
 from files import SharedFiles
 from history import History, NOZZLE_STEADY
 from pcfiles import PcFiles
+from plate import Plate
 import makerworld
 from swaps import Swaps
 
@@ -305,6 +309,7 @@ ROUTE_PERMS = {
     ("POST", "/api/spool"): "spools.manage",
     ("POST", "/api/swap"): "spools.manage",
     ("POST", "/api/plate"): "print",
+    ("POST", "/api/plate/wash"): "print",
     ("POST", "/api/autostart"): "print",
     ("GET", "/api/users"): "users.manage",
     ("POST", "/api/users"): "users.manage",
@@ -619,6 +624,8 @@ async def status(request: web.Request) -> web.Response:
     data = {**STATUS_CACHE["data"], "spools": request.app["history"].slot_info,
             "nozzle_info": request.app["history"].nozzle_info, "app_version": APP_VERSION,
             "autostart": autostart_view(), "me": me_view(request),
+            # Plate washes (2.7): last wash, plates/hours since, due (no names or notes).
+            "plate_wash": request.app["plate"].view(),
             # Swap questions (2.3) only for people who may answer them.
             "swaps": request.app["swaps"].view() if can(request, "spools.manage") else []}
     return web.json_response(data, headers={"Cache-Control": "no-store"})
@@ -1422,6 +1429,36 @@ async def plate(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
+async def plate_wash(request: web.Request) -> web.Response:
+    """The plate was washed just now: {"note"?}. The page always records "now" (pshare can give a time)."""
+    body = await json_body(request)
+    row = await request.app["plate"].wash(None, who(request), str(body.get("note") or "")[:255] or None)
+    log.info("Plate washed (%s) by %s (%s)", row["id"], who(request), client_ip(request))
+    return web.json_response({"ok": True, "plate_wash": request.app["plate"].view()})
+
+
+async def admin_plate_get(request: web.Request) -> web.Response:
+    return web.json_response(await request.app["plate"].admin_view(), headers={"Cache-Control": "no-store"})
+
+
+async def admin_plate_post(request: web.Request) -> web.Response:
+    """pshare: {"op": "wash", "at"?: ISO with zone, "note"?, "plate"?} | {"op": "delete", "id": "W3"}."""
+    body = await json_body(request)
+    pl = request.app["plate"]
+    try:
+        if body.get("op") == "wash":
+            row = await pl.wash(body.get("at"), who(request), body.get("note"), body.get("plate"))
+        elif body.get("op") == "delete":
+            row = await pl.delete(body.get("id"), who(request))
+        else:
+            raise web.HTTPBadRequest(text="op must be wash or delete")
+    except KeyError as err:
+        raise web.HTTPNotFound(text=str(err).strip("'"))
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    return web.json_response({**await pl.admin_view(), "ok": True, "changed": row})
+
+
 async def filament(request: web.Request) -> web.Response:
     """Filament drawer: stock, spending and usage per product (history.py)."""
     hist = request.app["history"]
@@ -1721,6 +1758,11 @@ async def on_startup(app: web.Application):
                          OPTIONS.get("public_url") or "", NOZZLE_STEADY)
     app["swaps"].audit = lambda name, detail: app["auth"].audit({"id": None, "name": name}, "swap answer", detail)
     app["swaps"].start()
+    # Plate washes (2.7): HA button, reminders (notify_service), sensor.printer_plate.
+    app["plate"] = Plate(app["history"], app["http"], HA_API, HA_TOKEN, OPTIONS, PREFIX)
+    app["plate"].audit = lambda name, action, detail: app["auth"].audit({"id": None, "name": name}, action, detail)
+    await app["plate"].refresh()
+    app["plate"].start()
     app["bridge_token"] = bridge_token()
     app["autostart_task"] = asyncio.create_task(autostart_loop(app))
 
@@ -1730,6 +1772,7 @@ async def on_cleanup(app: web.Application):
     app["autostart_task"].cancel()
     await app["history"].stop()
     await app["swaps"].stop()
+    await app["plate"].stop()
     proc = PROCS.get("go2rtc")
     if proc and proc.returncode is None:
         proc.terminate()
@@ -1796,6 +1839,9 @@ def main():
     app.router.add_get("/api/queue", queue_get)
     app.router.add_post("/api/queue", queue_op)
     app.router.add_post("/api/plate", plate)
+    app.router.add_post("/api/plate/wash", plate_wash)
+    app.router.add_get("/api/admin/plate", admin_plate_get)
+    app.router.add_post("/api/admin/plate", admin_plate_post)
     app.router.add_post("/api/autostart", autostart_op)
     app.router.add_get("/api/bridge/next", bridge_next)
     app.router.add_get("/api/bridge/status", bridge_status)

@@ -1,5 +1,5 @@
 name: Sir prints-a-lot
-version: "2.6.1"
+version: "2.7.0"
 slug: printer_share
 description: >-
   The 3D printer's camera, status, history and queue for family and friends
@@ -42,6 +42,9 @@ options:
   cloud_history: true
   filament_price_per_kg: 20
   currency: "€"
+  # Plate washes (2.7): remind to wash after this many print hours or plates since the last wash.
+  plate_wash_hours: 20
+  plate_wash_plates: 10
 schema:
   username: str
   password: password
@@ -51,6 +54,8 @@ schema:
   cloud_history: bool
   filament_price_per_kg: float
   currency: str
+  plate_wash_hours: float(1,)?
+  plate_wash_plates: int(1,)?
   # Optional: the page's name (tab, login page, home-screen app), default "Sir prints-a-lot".
   site_name: str?
   # Optional: the built-in admin's name on the page ("by …"), default "Admin".
@@ -69,3 +74,5 @@ schema:
   plate_entity: str?
   autostart_entity: str?
   autostart_cancel_entity: str?
+  # Plate washes (2.7): the input_button whose presses record a wash.
+  plate_washed_entity: str?

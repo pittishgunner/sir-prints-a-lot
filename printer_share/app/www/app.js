@@ -372,6 +372,7 @@ function render(s) {
     else if (s.print_status === 'finish' && end) endsEl.append('Finished ', el('b', '', when(end)));
     renderSteps(s);
     renderPlate(s, active);
+    renderWash(s.plate_wash, active);
     // The queue's Print buttons depend on these; redraw it when they change.
     const a = s.autostart || {};
     const qkey = [s.plate_clear, s.print_status, s.online, a.on, a.waiting, (a.countdown || {}).item].join('|');
@@ -1170,6 +1171,48 @@ function renderPlate(s, active) {
     box.appendChild(b);
 }
 
+// Plate washes (2.7): when the plate was last washed and what it went through since (plate.py).
+function washWords(w) {
+    if (!w || !w.last) return 'No plate wash recorded yet';
+    const hours = w.hours >= 10 ? Math.round(w.hours) : w.hours;
+    return `Plate washed ${hours} h / ${w.plates} plate${w.plates === 1 ? '' : 's'} ago`;
+}
+
+function renderWash(w, active) {
+    const box = $('wash');
+    box.replaceChildren();
+    box.hidden = !w || !Object.keys(w).length;
+    if (box.hidden) return;
+    box.classList.toggle('due', !!w.due);
+    box.append((w.due ? '⚠ ' : '') + washWords(w));
+    const last = w.last ? new Date(w.last) : null;
+    const facts = [];
+    if (last) {
+        facts.push(`Last wash: ${dayClock(last)}.`);
+        facts.push(`Since then: ${w.plates} plate(s), ${w.hours} print hours, ${w.failed} failed or cancelled`
+            + (w.paused ? `, ${w.paused} paused with spaghetti/adhesion errors` : '') + '.');
+    }
+    if (w.due) facts.push(`Wash it before the next print: ${w.reasons.join(', ')}.`);
+    if (w.limits) facts.push(`Reminder after ${w.limits.hours} print hours or ${w.limits.plates} plates, `
+        + 'or when a print fails or pauses in its first layers.');
+    box.title = facts.join('\n');
+    if (!can('print') || active) return;
+    const b = el('button', 'btn', 'Plate washed'); b.type = 'button';
+    b.title = 'Record that the plate was washed just now';
+    b.addEventListener('click', async () => {
+        if (!confirm('Record a plate wash now?\n\nThe count of print hours and plates starts again from zero.')) return;
+        b.disabled = true;
+        try {
+            const resp = await fetch('api/plate/wash', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                                        body: '{}'});
+            if (resp.status === 401) { location.href = '/login'; return; }
+            if (resp.ok) { lastStatus.plate_wash = (await resp.json()).plate_wash; renderWash(lastStatus.plate_wash, false); }
+            else { alert(await resp.text()); b.disabled = false; }
+        } catch (err) { b.disabled = false; }
+    });
+    box.appendChild(b);
+}
+
 async function queueOp(body) {
     try {
         const resp = await fetch('api/queue', {method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -1499,7 +1542,11 @@ function renderQueue(v) {
                 pb.disabled = why.length > 0;
                 pb.title = why.length ? `Can't print: ${why.join(', ')}.` : `Print "${it.title}" now (Bambu Studio on the PC sends it)`;
                 pb.addEventListener('click', async () => {
-                    if (!confirm(`Print "${it.title}" now?\n\nFile: ${it.file_name}\nThe PC opens it in Bambu Studio, slices it and sends it to the printer.`)) return;
+                    const pw = lastStatus.plate_wash || {};
+                    // Never blocks: a due plate wash is only a warning (2.7).
+                    const washWarn = pw.due ? `\n\n⚠ The plate is due a wash (${pw.reasons.join(', ')} since the last wash). `
+                        + 'Wash it first if you can, then press Plate washed.' : '';
+                    if (!confirm(`Print "${it.title}" now?\n\nFile: ${it.file_name}\nThe PC opens it in Bambu Studio, slices it and sends it to the printer.${washWarn}`)) return;
                     pb.disabled = true;
                     try {
                         const resp = await fetch('api/queue', {method: 'POST', headers: {'Content-Type': 'application/json'},

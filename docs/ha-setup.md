@@ -22,8 +22,9 @@ a working setup. `PREFIX` below = the Bambu Lab entities' prefix, e.g.
 2. Install **Sir prints-a-lot**, then fill the **Configuration** tab:
    `username`/`password` (the built-in admin), `printer_ip`, `access_code` (printer
    screen → Settings → LAN-only mode / access code), `entity_prefix`, `currency`,
-   `filament_price_per_kg`; optional `site_name`, `admin_name`, `notify_service`,
-   `public_url`.
+   `filament_price_per_kg`, `plate_wash_hours` / `plate_wash_plates` (2.7: remind to wash
+   the plate after that many print hours or plates since the last wash, default 20 / 10, a
+   starting guess); optional `site_name`, `admin_name`, `notify_service`, `public_url`.
 3. Start it; the page is on port 8766. Updates show up in HA when the version in
    `printer_share/config.yaml` goes up.
 
@@ -36,6 +37,7 @@ Settings → Devices & services → Helpers → Create helper:
 | Toggle | Printer plate clear → `input_boolean.printer_plate_clear` | "plate cleared" button, queue, auto-start |
 | Toggle | Printer auto start → `input_boolean.printer_auto_start` | auto-start switch (needs the print bridge) |
 | Button | Printer auto start cancel → `input_button.printer_auto_start_cancel` | Cancel from the phone |
+| Button | Printer plate washed → `input_button.printer_plate_washed` | each press records a plate wash (2.7, optional; the page and pshare can too) |
 | Template → Sensor | P2S End time stable → `sensor.p2s_end_time_stable` | end time on the page and in the estimate |
 
 Template sensor: device class **Timestamp**. State template:
@@ -50,7 +52,14 @@ Availability template (under Advanced options):
 {{ states('sensor.PREFIX_print_status') in ['running', 'pause'] and has_value('sensor.PREFIX_remaining_time') }}
 ```
 
-Other entity ids? Set the matching app options (`plate_entity`, `end_time_entity`, ...).
+Other entity ids? Set the matching app options (`plate_entity`, `end_time_entity`,
+`plate_washed_entity`, ...).
+
+The app publishes `sensor.printer_plate` (2.7): state = print hours since the last plate wash;
+attributes `plates`, `failed`, `paused`, `last_wash`, `due`, `due_reason`. A tile of it and a
+button card for `input_button.printer_plate_washed` fit a dashboard. Plate reminders are pushed
+through `notify_service` (once per wash each): when a print ends past the limits, and at once when
+a print fails or pauses with a spaghetti/adhesion error in its first 5 layers.
 
 ## 4. Camera for dashboards
 

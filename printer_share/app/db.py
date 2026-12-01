@@ -27,8 +27,8 @@ log = logging.getLogger("printer_share.db")
 DB_NAME = "printer_share"
 DB_USER = "printer_share"
 CREDS_FILE = Path("/data/db.json")
-SCHEMA_VERSION = 6              # 2: users, sessions, audit (2.0.0); 3: spool ledger (2.1.0); 4: nozzles (2.2.0); 5: swap checks (2.3.0)
-                                # 6: projects (2.4.0)
+SCHEMA_VERSION = 7              # 2: users, sessions, audit (2.0.0); 3: spool ledger (2.1.0); 4: nozzles (2.2.0); 5: swap checks (2.3.0)
+                                # 6: projects (2.4.0); 7: plate washes (2.7.0)
 
 TS = "updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"
 SCHEMA = [
@@ -91,6 +91,17 @@ SCHEMA = [
         shop VARCHAR(80) NULL, note VARCHAR(255) NULL, retired VARCHAR(20) NULL, extra LONGTEXT NULL, {TS})""",
     f"""CREATE TABLE IF NOT EXISTS nozzle_installs (id INT AUTO_INCREMENT PRIMARY KEY, nozzle_id VARCHAR(16) NOT NULL,
         from_at DATETIME NOT NULL, to_at DATETIME NULL, by_who VARCHAR(20) NULL, {TS}, KEY (from_at), KEY (nozzle_id))""",
+    # Plate washes (2.7, plate.py): when the build plate was washed. "plate" names the plate for a
+    # future second one (NULL = the only plate). by_who / note never reach the page.
+    f"""CREATE TABLE IF NOT EXISTS plate_washes (id INT AUTO_INCREMENT PRIMARY KEY, at DATETIME NOT NULL,
+        by_who VARCHAR(60) NULL, note VARCHAR(255) NULL, plate VARCHAR(40) NULL, {TS}, KEY (at))""",
+    # What the printer did to the plate that the history doesn't keep: pauses with an error and failures,
+    # with the layer they happened at. adhesion = an adhesion-type error (spaghetti, first layer);
+    # early = within the first plate.EARLY_LAYERS layers (the "wash before resending" reminder).
+    f"""CREATE TABLE IF NOT EXISTS plate_events (id INT AUTO_INCREMENT PRIMARY KEY, at DATETIME NOT NULL,
+        kind VARCHAR(12) NOT NULL, layer INT NULL, code VARCHAR(255) NULL, text VARCHAR(500) NULL,
+        adhesion TINYINT NOT NULL DEFAULT 0, early TINYINT NOT NULL DEFAULT 0, job_start VARCHAR(40) NULL, {TS},
+        KEY (at))""",
     # AMS RFID readings over time (one row per change).
     """CREATE TABLE IF NOT EXISTS ams_readings (id BIGINT AUTO_INCREMENT PRIMARY KEY, at DATETIME NOT NULL,
         slot VARCHAR(8) NOT NULL, spool_id VARCHAR(16) NULL, remain INT NULL, rfid VARCHAR(64) NULL,
