@@ -340,6 +340,25 @@ async def http_tests():
     aq = await (await c.get("/api/admin/queue", headers=TOK)).json()
     check(aq["print_folder"] == "print_jobs" and any(i.get("file") == "print_jobs/old.3mf" for i in aq["items"]),
           "pshare sees the print folder and full items")
+    # Dry run (1.6.3): a bridge that would only check leaves the print to a live one, unless it is the only one.
+    for it in hist.queue.items():
+        if (it.get("print") or {}).get("state") in stores.IN_FLIGHT:
+            hist.queue.report(it["id"], "failed", "test")
+    hist.queue.request_print(vase["id"], "test")
+    dry = {**B("MAC-1"), "X-Bridge-Dry": "1"}
+    r = await (await c.get("/api/bridge/next", headers=dry)).json()
+    view = await (await c.get("/api/queue", headers=TOK)).json()
+    mac = next(x for x in view["bridge"]["bridges"] if x["host"] == "MAC-1")
+    check(r["job"] is None and r["usable"] is True and mac["dry"] is True, "Dry run with a live bridge online: leaves it")
+    r = await (await c.get("/api/bridge/next", headers={**B("PC-1"), "X-Bridge-Dry": "0"})).json()
+    check(r["job"] and r["job"]["id"] == vase["id"], "the live bridge takes it")
+    hist.queue.report(vase["id"], "refused", "test")
+    hist.queue.write(lambda d: [i.pop("print", None) for i in d["items"] if i["id"] == vase["id"]])
+    hist.queue.request_print(vase["id"], "test")
+    server.BRIDGES["PC-1"]["seen"] = time.time() - 1000
+    server.BRIDGES["OLD-PC"]["seen"] = time.time() - 1000
+    r = await (await c.get("/api/bridge/next", headers=dry)).json()
+    check(r["job"] and r["job"]["id"] == vase["id"], "the only bridge online takes it even in Dry run")
     (SHARE / "print_jobs" / "old.3mf").unlink()
     await server.refresh_print_files(app)
     view = await (await c.get("/api/queue", headers=TOK)).json()

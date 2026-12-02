@@ -984,9 +984,19 @@ def bridge_hosts(now: float | None = None) -> list[dict]:
             why = "can't reach HA's share"
         elif b.get("unable"):
             why = f"can't print right now: {b['unable']}"
-        out.append({"host": host, "online": online, "usable": online and not why, "why": why,
+        out.append({"host": host, "online": online, "usable": online and not why, "why": why, "dry": bool(b.get("dry")),
                     "version": b.get("version"), "studio": b.get("studio"), "seen": round(b.get("seen", 0))})
     return out
+
+
+def may_claim(host: str) -> bool:
+    """A usable bridge may take the next print; one in Dry run (it would only check,
+    never send) leaves it to a usable bridge that isn't, and takes it when it is the only one."""
+    hosts = {b["host"]: b for b in bridge_hosts() if b["usable"]}
+    me = hosts.get(host)
+    if not me:
+        return False
+    return not me["dry"] or not any(not b["dry"] for b in hosts.values())
 
 
 def usable_bridges() -> list[str]:
@@ -1018,7 +1028,7 @@ def bridge_info() -> dict:
     auto = BRIDGE.get("plate_auto") or {}
     return {"online": bool(usable), "host": ", ".join(b["host"] for b in usable) or None,
             "problem": None if usable else no_bridge_reason(),
-            "bridges": [{k: b[k] for k in ("host", "online", "usable", "why", "version", "studio")} for b in hosts],
+            "bridges": [{k: b[k] for k in ("host", "online", "usable", "why", "dry", "version", "studio")} for b in hosts],
             "version": usable[0]["version"] if usable else None, "studio": usable[0]["studio"] if usable else None,
             "plate_auto_at": round(auto["at"]) if auto.get("at") else None, "plate_auto_reason": auto.get("reason")}
 
@@ -1395,6 +1405,8 @@ def _bridge_seen(request: web.Request) -> str:
     b["share"] = request.headers.get("X-Bridge-Share") == "ok"
     # 1.6.2+: why this computer can't run Studio now ("the Mac's screen is locked"), "" = it can.
     b["unable"] = str(request.headers.get("X-Bridge-Unable") or "").strip()[:120]
+    # 1.6.3+: Dry run on (checks everything, never presses Send). Older bridges don't say: taken as live.
+    b["dry"] = request.headers.get("X-Bridge-Dry") == "1"
     return host
 
 
@@ -1432,7 +1444,7 @@ async def bridge_next(request: web.Request) -> web.Response:
     hist, pf = request.app["history"], request.app["printfiles"]
     await expire_stale_prints(hist)
     usable = host in usable_bridges()
-    job = await asyncio.to_thread(hist.queue.claim, host) if usable else None
+    job = await asyncio.to_thread(hist.queue.claim, host) if may_claim(host) else None
     if job:
         why = await print_blockers(request.app)
         bad = file_problem(pf, job.get("file"))

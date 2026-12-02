@@ -74,7 +74,7 @@ if IS_WIN and os.path.isdir(VENV_SITE):  # autostart uses the base pythonw (no c
     import site
     site.addsitedir(VENV_SITE)
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 CONFIG_FILE = os.path.join(HERE, "config.json")
 STATE_FILE = os.path.join(HERE, "state.json")
 LOG_FILE = os.path.join(HERE, "bridge.log")
@@ -262,7 +262,7 @@ class Bridge:
         """Who is asking: every request to the app carries them (the app knows each bridge by its host)."""
         return {"X-Bridge-Token": self._token(fresh=fresh), "X-Bridge-Host": platform.node(), "X-Bridge-Version": VERSION,
                 "X-Bridge-Studio": self.studio_version, "X-Bridge-Share": "ok" if self.share_ok() else "missing",
-                "X-Bridge-Unable": self.unable()}
+                "X-Bridge-Unable": self.unable(), "X-Bridge-Dry": "1" if self.dry_run else "0"}
 
     def api(self, method, path, body=None, timeout=20):
         for attempt in (0, 1):
