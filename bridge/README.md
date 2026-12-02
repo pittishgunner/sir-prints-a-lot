@@ -1,7 +1,8 @@
 # Printer Share print bridge
 
 Makes the ▶ button on the page's "Up next" queue start a real print,
-by driving **Bambu Studio on this PC**. The printer stays in cloud mode (Bambu
+by driving **Bambu Studio on this computer**. More than one computer may run
+it (bridge 1.6, app 2.10): whichever is online and free takes the print. The printer stays in cloud mode (Bambu
 Handy keeps working): Studio signs the print command itself, nothing is bypassed.
 It also tells the Claude session named on a queue item what happened to its print.
 
@@ -11,10 +12,13 @@ Runs on **Windows** (tray icon, `install.ps1`) and **macOS** (menu-bar icon,
 ## How a print goes
 
 1. Someone presses ▶ on a queue item that has a `file` (a single-plate `.3mf` on
-   this PC). The page only allows it when the plate is marked clear, the printer
-   is online and idle, and this bridge is online.
-2. The bridge (polling `/api/bridge/next` every 4 s) claims it, starts **its own**
-   Bambu Studio window with the file (Studio's `single_instance` is off, so the
+   Home Assistant's share, named by its path there: `print_jobs/cube.3mf`). The
+   page only allows it when the plate is marked clear, the printer is online and
+   idle, and a print bridge is online.
+2. A bridge (polling `/api/bridge/next` every 4 s) claims it, copies the file
+   from its mount of the share to `jobs/<item>/` here (a network hiccup can't
+   break it while Studio works; removed afterwards), starts **its own**
+   Bambu Studio window with that copy (Studio's `single_instance` is off, so the
    user's Studio windows are never touched), presses **Slice plate**, then
    **Print plate**, and reads the **Send print job** dialog: time, grams,
    printer, warnings, whether Send is enabled.
@@ -30,21 +34,38 @@ Runs on **Windows** (tray icon, `install.ps1`) and **macOS** (menu-bar icon,
    items with a `session`, the bridge runs a short headless `claude -p` (Haiku)
    that delivers the event to that session with SendMessage.
 
-## File list and previews (bridge 1.2, Printer Share 1.17)
+## Print files on HA's share (bridge 1.6, app 2.10)
 
-Every 10 min (`files_every_s`) the bridge sends the `.3mf` files under
-`file_roots` (local.json, in order;
-`pc_files.py`) to `/api/bridge/files`: path, plate count and, for sliced files,
-plate 1's time, grams and filaments. The app uses it for **↻ Re-print** on a
-history entry (a `.3mf` with the job's name; the first root and shallowest
-folder win) and for the queue rows' details. When `/api/bridge/next` lists
-`want_thumbs`, the bridge posts that file's `Metadata/plate_1.png` and (1.3,
-Printer Share 2.4.1) `Metadata/top_1.png` to `/api/bridge/thumb`. The queue
-rows show the top view cropped to the parts and turned 90° counter-clockwise,
-which is how the printer camera sees the plate; plate_1.png is drawn from
-another corner, so it is what a click enlarges. Files with more than one plate
-are listed, but ▶ refuses them.
-`python pc_files.py FOLDER...` shows what would be sent.
+Queued files live on Home Assistant's `share`, in the app's print folder
+(option `print_folder`, default `print_jobs`). The app reads them itself
+(plates, time, grams, colours, previews, re-print matches), so no computer has to
+send lists, and every bridge reaches the same files:
+
+- **This computer's mount of the share**: `\<ha_host>\share` on Windows,
+  `/Volumes/share` on a Mac (Finder: Go → Connect to Server →
+  `smb://<ha_host>/share`, and add it to Login Items), or local.json
+  `shares`.`share`. Every request says whether it is there (`X-Bridge-Share`); a
+  bridge without it gets no prints and the page says so.
+- **Queueing**: `pshare.py queue add "..." --file <local .3mf>` copies the file
+  to `<share>/print_jobs/` (the same file is reused; another file of that name
+  that a queued item still uses gets `_2`). Re-sliced? `queue edit ID --file` again.
+- **Items from before 2.10** name a computer's own path: the bridge on that
+  computer copies the file to the share and points the item there by itself
+  (`legacy_files` in `/api/bridge/next`).
+
+## Several computers
+
+- Each bridge is known by its host name. Any online bridge that is 1.6 or newer
+  and reaches the share may take a print; the claim is locked, so only one gets it,
+  and only that one may report on it.
+- While it works (slicing can take 15 min) it sends a heartbeat every 30 s; a
+  bridge silent for 5 min while working: the print is marked failed with its name.
+- One bridge watches the plate on the camera (`plate_watcher`, it keeps the job
+  while online), so the camera isn't asked twice.
+- Notifications: an item's Claude session runs on the computer that queued it
+  (pshare sends its host name); only that computer's bridge tells it. Items
+  without one are told by the plate watcher.
+- Quitting one bridge is fine: another online one takes the next print.
 
 ## Plate watch (camera)
 
@@ -82,13 +103,14 @@ as `frames/check_<time>_<empty|not>.jpg` (last 40).
 | `studio_job.ps1` | Windows Studio driver: `prepare` / `send` / `close` (JSON lines on stdout) |
 | `uia.ps1` | Windows UI Automation helpers; clicks are posted to the control, the mouse doesn't move |
 | `studio_mac.py` | macOS Studio driver (Accessibility, pyobjc): same actions and output, plus `probe` |
-| `pc_files.py` | .3mf file list + previews for the app |
+| `share_files.py` | HA's share from this computer: its mount, share paths, copying a file there (also used by pshare) |
 | `install.ps1` | Windows: creates `.venv` (pystray, Pillow), sets autostart, starts it |
 | `install_mac.sh` | macOS: creates `.venv` (+ pyobjc), LaunchAgent, starts it |
-| `../local.json` | this PC's values: `ha_host`, `public_url`, `printer_name` (the printer's name in Studio), `file_roots`, `python`, `notify_cwd`; optional `token_file`, `shares` (see `../local.example.json`) |
+| `../local.json` | this PC's values: `ha_host`, `public_url`, `printer_name` (the printer's name in Studio), `python`, `notify_cwd`; optional `token_file`, `shares` (see `../local.example.json`) |
 | `config.json` | optional overrides of `DEFAULTS` in bridge.py (git-ignored) |
 | `state.json` | dry run / paused / last relayed event |
 | `bridge.log` | log (rotating, 1 MB) |
+| `jobs/` | the local copy of the file being printed (git-ignored, removed after each print) |
 
 Autostart: scheduled task **Printer Share - print bridge** (install.ps1): at logon
 (1 min delay) and every 5 min it runs the base `pythonw.exe` with `bridge.py`. A
@@ -114,11 +136,11 @@ and only from the LAN (requests through Cloudflare are refused).
 
 ## Needs
 
-- This PC on and logged in; Bambu Studio installed and signed in.
+- This computer on and logged in, with HA's share mounted; Bambu Studio installed and signed in.
 - `claude` CLI signed in for notifications (failed ones, e.g. at the usage
   limit, are retried every 30 min for ~6 h). The normal sign-in can expire; for
   unattended use run `claude setup-token` once.
-- Queue items with `file` (absolute path of a single-plate .3mf) and, for
+- Queue items with `file` (a single-plate .3mf on HA's share) and, for
   notifications, `session` (the Claude session's name).
 
 Limitations: plate 1 only (one plate per queue item); Studio may change its UI

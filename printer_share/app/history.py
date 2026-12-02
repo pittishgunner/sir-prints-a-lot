@@ -1541,7 +1541,7 @@ class History:
         run = item.get("run") or {}
         if run.get("result") == "finish" and run.get("duration"):   # a re-print: that run's time
             return int(run["duration"]), "history"
-        pc = getattr(self, "pcfiles", None)                       # the sliced .3mf's time (pcfiles.py)
+        pc = getattr(self, "printfiles", None)                    # the sliced .3mf's time (printfiles.py)
         info = pc.info(item.get("file")) if pc else None
         if info and info.get("prediction"):
             return int(info["prediction"]), "file"

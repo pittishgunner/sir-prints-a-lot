@@ -218,6 +218,10 @@ class DB:
         self.call(lambda cur: cur.execute("REPLACE INTO kv (k, v) VALUES (%s, %s)",
                                           (key, json.dumps(value, ensure_ascii=False))))
 
+    def kv_delete(self, *keys: str) -> None:
+        if keys:
+            self.call(lambda cur: cur.execute(f"DELETE FROM kv WHERE k IN ({', '.join(['%s'] * len(keys))})", keys))
+
 
 # ---------------------------------------------------------------- bootstrap
 

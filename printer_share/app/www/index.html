@@ -572,14 +572,14 @@
             <li><b>↻ on a past print</b> in Print history: puts it in the queue again with its picture, filaments, time and cost.
               ✓ there means it's already queued.</li>
             <li><b>Just a name</b>: a reminder line. Use the printer job's exact name, or it can't be ticked off by itself.</li>
-            <li>Claude sessions add finished, sliced jobs (a .3mf on the PC) with their own notes.</li>
+            <li>Claude sessions add finished, sliced jobs (a .3mf they put on Home Assistant's share) with their own notes.</li>
           </ul>
         </section>
         <section>
           <h4>What a row shows</h4>
           <ul>
             <li>Picture: click to enlarge. It's the past print's picture, the MakerWorld cover, or plate 1 of the .3mf
-              (the PC sends that one within seconds while the print bridge runs).</li>
+              (read from the file on the share within 2 minutes).</li>
             <li>Colour dots, grams, cost and profile; then the note; then where it comes from
               (<i>↻ of &lt;date&gt; ✓</i>), the file name or "start it from Bambu Handy", the MakerWorld link and who added it.</li>
             <li>Time on the right: your own (click to set it), else MakerWorld's, the sliced file's, or how long the same print took
@@ -590,9 +590,11 @@
         <section>
           <h4>Printing with ▶</h4>
           <ul>
-            <li>▶ sends the print through Bambu Studio on the owner's PC. It only works for a single-plate .3mf that is on that PC,
-              with the plate marked clear, the printer online and idle, and the print bridge online. Hover ▶ to see what's missing.</li>
-            <li>MakerWorld prints and past prints without a .3mf on the PC have no ▶: start them from Bambu Handy.
+            <li>▶ sends the print through Bambu Studio on a computer that runs the print bridge (more than one may run it;
+              whichever is free takes the print). It only works for a single-plate .3mf on Home Assistant's share,
+              with the plate marked clear, the printer online and idle, and a print bridge online. Hover ▶ to see what's missing,
+              and "Print bridge online" for each computer.</li>
+            <li>MakerWorld prints and past prints without a .3mf on the share have no ▶: start them from Bambu Handy.
               The queue still recognises them when they start.</li>
             <li><b>⏵ Auto-start</b> (switch in the Up next header): when the printer is idle, the plate is marked clear
               (by hand or by the camera check) and the bridge is online, the <i>first</i> item starts by itself after a

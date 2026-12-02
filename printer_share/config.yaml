@@ -1,5 +1,5 @@
 name: Sir prints-a-lot
-version: "2.9.0"
+version: "2.10.0"
 slug: printer_share
 description: >-
   The 3D printer's camera, status, history and queue for family and friends
@@ -26,7 +26,8 @@ host_network: true
 map:
   - type: homeassistant_config
     read_only: false
-  # Read-only: print files mirrored from the PC into /share/printer_files.
+  # Read-only: print files (2.10: /share/<print_folder>, published by pshare) and
+  # downloads mirrored from a PC (/share/printer_files).
   - type: share
     read_only: true
 ports:
@@ -76,3 +77,5 @@ schema:
   autostart_cancel_entity: str?
   # Plate washes (2.7): the input_button whose presses record a wash.
   plate_washed_entity: str?
+  # Print files (2.10): the folder on HA's share for queued .3mf files, default "print_jobs".
+  print_folder: str?

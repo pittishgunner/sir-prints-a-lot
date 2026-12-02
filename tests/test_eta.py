@@ -175,7 +175,7 @@ a = qs.items()[0]["id"]
 qs.write(lambda d: d["items"][0].update(status="done", result="finish", started="2026-11-25T10:00:00+00:00",
                                          ended="2026-11-25T11:45:00+00:00"))
 hh = H.History.__new__(H.History)
-hh.queue, hh.db, hh.pcfiles = qs, DB, None
+hh.queue, hh.db, hh.printfiles = qs, DB, None
 hh.tz, hh.live = TZ, {"status": "running", "end": (datetime.now(UTC) + mins(30)).isoformat(), "plate": "off", "autostart": "off"}
 hh._eta_model, hh._eta_at, hh._eta_samples = None, 0.0, None
 hh.entries = lambda: [dict(e) for e in entries]

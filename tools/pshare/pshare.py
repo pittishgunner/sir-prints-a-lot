@@ -19,8 +19,12 @@ Never presses print: printing stays the owner's decision (the API refuses).
   pshare.py queue add --link https://makerworld.com/en/models/123#profileId-456   name, picture, time from MakerWorld;
                                                the print is then matched by its design id even under another name
   pshare.py queue edit ID [--title T] [--file PATH] [--session NAME] [--project NAME|""] [--minutes N] [--note T] [--link URL]
+                                               --file (2.10): print files live on HA's share. A local .3mf is copied to
+                                               <share>/print_jobs/ (the same file is reused; another file of that name
+                                               that a queued item uses gets _2); a path on the share mount or a share
+                                               path ("print_jobs/x.3mf") is used as is. Re-slice = run edit --file again
   pshare.py queue remove|done|requeue ID
-  pshare.py queue reprint HISTORY_ID           queue a past print again (its .3mf on the PC is found by name)
+  pshare.py queue reprint HISTORY_ID           queue a past print again (its .3mf on HA's share is found by name)
 
   pshare.py projects                           projects with their prints and queue items (a queue item's prints
                                                join its project by themselves when they print)
@@ -76,10 +80,14 @@ ISO times need a zone: 2026-11-17T20:15+02:00 or ...Z.
 import argparse
 import json
 import os
+import platform
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bridge"))
+import share_files  # noqa: E402  (bridge/share_files.py: the share's paths, copying a file there)
 
 
 def _local() -> dict:
@@ -124,7 +132,9 @@ def call(method: str, path: str, body: dict | None = None):
         token = f.read().strip()
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(BASE + path, data=data, method=method,
-                                 headers={"X-Bridge-Token": token, "Content-Type": "application/json"})
+                                 # X-Bridge-Host: this computer, so only its print bridge tells a --session what happened
+                                 headers={"X-Bridge-Token": token, "Content-Type": "application/json",
+                                          "X-Bridge-Host": platform.node()})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read() or b"null")
@@ -132,6 +142,25 @@ def call(method: str, path: str, body: dict | None = None):
         sys.exit(f"error {err.code}: {err.read().decode(errors='replace').strip()}")
     except urllib.error.URLError as err:
         sys.exit(f"Printer Share not reachable: {err.reason}")
+
+
+def share_file(path: str, item_id: str | None) -> str:
+    """--file -> the file's path on HA's share: a share path or a path on this
+    computer's mount of the share as is, a local .3mf copied there first."""
+    root = share_files.share_root(HA_HOST, LOCAL)
+    if not os.path.isabs(path) and "\\" not in path and path.lower().endswith(".3mf") and not os.path.isfile(path):
+        return path.strip("/")                    # already a share path; the app checks it is there
+    rel = share_files.to_share(path, root)
+    if rel:
+        return rel
+    q = call("GET", "/api/admin/queue")
+    names = {i.get("file") for i in q.get("items", []) if i.get("status") != "done" and i.get("id") != item_id}
+    try:
+        rel = share_files.publish(path, root, q.get("print_folder") or "print_jobs", lambda r: r in names)
+    except (OSError, ValueError) as err:
+        sys.exit(str(err))
+    print(f"copied to HA's share: {rel}", file=sys.stderr)
+    return rel
 
 
 def out(value):
@@ -213,6 +242,8 @@ def main(argv=None):
         body = {"op": a.op}
         fields = {k: getattr(a, k) for k in ("title", "file", "session", "project", "minutes", "note", "link")
                   if getattr(a, k) is not None}
+        if fields.get("file"):
+            fields["file"] = share_file(fields["file"], None if a.op == "add" else a.arg)
         if a.op == "add":
             body.update(fields, title=a.arg or fields.get("title"))
         else:

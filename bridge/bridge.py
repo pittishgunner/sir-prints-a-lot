@@ -1,23 +1,29 @@
 """Printer Share print bridge (tray app on Windows, menu-bar app on macOS).
 
 Turns the "Print" button on the page's queue into a real print, via
-Bambu Studio on this PC (the printer stays in cloud mode; Studio signs the
+Bambu Studio on this computer (the printer stays in cloud mode; Studio signs the
 command itself). Also tells the Claude session named on a queue item when its
-print is sent, refused, started, finished or failed.
+print is sent, refused, started, finished or failed (only sessions that run on
+this computer: the app sends each event to one bridge).
+
+1.6 (app 2.10): print files live on Home Assistant's share; queue items name
+them by their path there ("print_jobs/x.3mf"). More than one computer may run
+a bridge: whichever polls first takes a print. Each one is known by its host
+name and says in every request whether it reaches the share (X-Bridge-Share).
 
 Loop (every few seconds):
-  GET  /api/bridge/next      heartbeat + the next requested print (claimed)
+  GET  /api/bridge/next      heartbeat + the next requested print (claimed by this host),
+                             who watches the plate, and older items whose file is still
+                             on one computer (copied to the share here when it is this one)
+  copy the .3mf              from the share to jobs/ here (share_files.py), so a network
+                             hiccup can't break it while Studio works
   run the Studio driver      own Studio window: open -> slice -> read send dialog
                              (studio_job.ps1 on Windows, studio_mac.py on macOS)
-  GET  /api/bridge/status    plate clear / printer idle, re-checked before Send
+  GET  /api/bridge/status    plate clear / printer idle, re-checked before Send; also
+                             every 30 s while working (heartbeat: a silent bridge's print fails after 5 min)
   run the driver's send      press Send; wait for the printer to start
   POST /api/bridge/report    each step, shown live on the page
   GET  /api/bridge/events    relayed to sessions with a short headless `claude -p`
-  POST /api/bridge/thumb     a queued file's previews (plate_1.png + top_1.png), when /next lists it in want_thumbs
-
-Files (1.2, every 10 min): POST /api/bridge/files = the .3mf files under
-file_roots (pc_files.py) so the page can re-print history entries and show
-what a queued file is.
 
 Safety: never touches the user's own Studio windows (only processes it
 started); refuses when Studio shows a warning or Send is disabled, when the
@@ -25,7 +31,7 @@ printer name isn't the configured one, when the plate isn't marked clear or the
 printer is busy. "Dry run" (tray menu, on until switched off) does everything
 except pressing Send.
 
-Plate watch: while the plate is marked "needs clearing" and the printer is
+Plate watch (only the bridge the app names, plate_watcher): while the plate is marked "needs clearing" and the printer is
 idle, a camera frame is checked (plate_check.py: Haiku compares it with
 frames/ref_empty.jpg) a few seconds after the door closes and every 5 min;
 two empty answers in a row mark the plate clear. It never starts a print.
@@ -58,6 +64,8 @@ import urllib.error
 import urllib.request
 import webbrowser
 
+import share_files
+
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -66,7 +74,7 @@ if IS_WIN and os.path.isdir(VENV_SITE):  # autostart uses the base pythonw (no c
     import site
     site.addsitedir(VENV_SITE)
 
-VERSION = "1.5.1"
+VERSION = "1.6"
 CONFIG_FILE = os.path.join(HERE, "config.json")
 STATE_FILE = os.path.join(HERE, "state.json")
 LOG_FILE = os.path.join(HERE, "bridge.log")
@@ -147,8 +155,8 @@ DEFAULTS = {
     "plate_watch": True,           # mark the plate clear when the camera shows it empty
     "plate_check_every_s": 300,
     "plate_check_slow_s": 900,     # after many "not empty" answers in a row
-    "file_roots": LOCAL.get("file_roots") or [],   # folders with .3mf files for re-prints (first root wins)
-    "files_every_s": 600,
+    "share_root": share_files.share_root(HA_HOST, LOCAL, IS_WIN),   # this computer's mount of HA's share
+    "heartbeat_s": 30,             # while a print is being prepared or sent
 }
 ACTIVE = {"running", "prepare", "pause", "init", "slicing"}
 
@@ -188,8 +196,13 @@ class Bridge:
         self._sent_recently: dict[str, float] = {}
         self.on_change = lambda: None
         self.studio_version = self._studio_version()
+        self.host = platform.node()
 
     # -------------------------------------------------------- persistence / ui
+    def share_ok(self) -> bool:
+        root = self.cfg.get("share_root") or ""
+        return bool(root) and os.path.isdir(root)
+
     def save_state(self):
         save_json(STATE_FILE, {"dry_run": self.dry_run, "paused": self.paused, "quit": self.quit,
                                "quit_at": self.quit_at, "events_seq": self.events_seq})
@@ -236,6 +249,7 @@ class Bridge:
                 "X-Bridge-Host": platform.node(),
                 "X-Bridge-Version": VERSION,
                 "X-Bridge-Studio": self.studio_version,
+                "X-Bridge-Share": "ok" if self.share_ok() else "missing",
                 "Content-Type": "application/json",
             })
             try:
@@ -316,12 +330,18 @@ class Bridge:
             self.studio_version = version
         pid = None
         keep_open = False
+        work = os.path.join(HERE, "jobs", str(item.get("id") or "job"))
+        beat = threading.Event()
+        threading.Thread(target=self._heartbeat, args=(beat,), daemon=True).start()
         try:
-            path = item.get("file") or ""
-            if not os.path.isfile(path):
+            rel = item.get("file") or ""
+            try:
+                path = share_files.fetch(rel, self.cfg["share_root"], work)
+            except (OSError, ValueError) as err:
                 # Only the name: the message shows on the page, folders can be private.
-                return self.report(item, "refused", f"File not found on the PC: {os.path.basename(path) or '(none)'}")
-            self.report(item, "opening", "Opening it in Bambu Studio")
+                return self.report(item, "refused", f"Couldn't copy {rel.split('/')[-1] or '(no file)'} from HA's share "
+                                                    f"on {self.host}: {type(err).__name__}")
+            self.report(item, "opening", f"Opening it in Bambu Studio on {self.host}")
             res = self.studio("prepare", self.cfg["slice_timeout_s"] + 400, file=path,
                               on_step=lambda s: self.report(item, s, {"slicing": "Slicing", "ready": "Opening the send dialog"}.get(s, s)))
             pid = res.get("pid")
@@ -365,9 +385,37 @@ class Bridge:
             log.exception("Job failed")
             self.report(item, "failed", f"Bridge error: {err}")
         finally:
+            beat.set()
             if pid and not keep_open:
                 self.close_studio(pid)
+            if not keep_open:
+                shutil.rmtree(work, ignore_errors=True)
             self.job_title = None
+
+    def _heartbeat(self, done):
+        """While a print is being prepared or sent (slicing can take 15 min): tell
+        the app this bridge is alive, or it marks the print failed after 5 min."""
+        while not done.wait(self.cfg["heartbeat_s"]):
+            try:
+                self.api("GET", "/api/bridge/status")
+            except Exception as err:  # noqa: BLE001
+                log.info("Heartbeat failed: %s", err)
+
+    def publish_legacy(self, items, folder):
+        """Queue items from before 2.10 name a file on one computer: the bridge
+        on that computer copies it to HA's share and points the item there."""
+        for it in items:
+            path = it.get("file") or ""
+            if not os.path.isfile(path):
+                continue          # another computer's file
+            try:
+                names = {i.get("file") for i in self.api("GET", "/api/admin/queue").get("items", [])
+                         if i.get("status") != "done" and i.get("id") != it.get("id")}
+                rel = share_files.publish(path, self.cfg["share_root"], folder, lambda r: r in names)
+                self.api("POST", "/api/queue", {"op": "edit", "id": it["id"], "file": rel})
+                log.info("Copied %s to the share as %s (queue item %s)", os.path.basename(path), rel, it["id"])
+            except Exception as err:  # noqa: BLE001
+                log.warning("Copying %s to the share failed: %s", os.path.basename(path), err)
 
     # -------------------------------------------------------- notifications
     def queue_events(self, seq):
@@ -446,6 +494,9 @@ class Bridge:
                 st = self.api("GET", "/api/bridge/status")
             except Exception:  # noqa: BLE001
                 continue
+            if st.get("plate_watcher") not in (None, self.host):
+                last_plate, last_door, misses, next_check = st.get("plate_clear"), st.get("door"), 0, 0.0
+                continue          # another computer's bridge watches the plate
             plate = st.get("plate_clear")
             if (last_plate == "off" and plate == "on" and time.time() - auto_cleared_at > 60
                     and st.get("print_status") not in ACTIVE):
@@ -526,39 +577,6 @@ class Bridge:
             except OSError:
                 pass
 
-    # -------------------------------------------------------- .3mf files and previews
-    def files_loop(self):
-        """Send the list of .3mf files on this PC every files_every_s."""
-        import pc_files
-        while not self.stop.is_set():
-            if not self.paused:
-                try:
-                    files = pc_files.scan(self.cfg["file_roots"])
-                    res = self.api("POST", "/api/bridge/files", {"files": files}, timeout=60)
-                    log.info("File list sent: %s .3mf files", res.get("files"))
-                except Exception as err:  # noqa: BLE001
-                    log.warning("Sending the file list failed: %s", err)
-                    self.stop.wait(60)
-                    continue
-            self.stop.wait(self.cfg["files_every_s"])
-
-    def send_previews(self, paths):
-        import pc_files
-        for path in paths[:3]:
-            try:
-                body = {"path": path, "png": pc_files.preview(path)}
-                try:
-                    body["top"] = pc_files.top_view(path)     # None: the file has no top view
-                except Exception:  # noqa: BLE001
-                    body["top"] = None
-            except Exception as err:  # noqa: BLE001
-                body = {"path": path, "error": str(err)[:200]}
-            try:
-                self.api("POST", "/api/bridge/thumb", body, timeout=30)
-                log.info("Preview for %s: %s", os.path.basename(path), body.get("error") or "sent")
-            except Exception as err:  # noqa: BLE001
-                log.warning("Sending the preview for %s failed: %s", os.path.basename(path), err)
-
     # -------------------------------------------------------- main loop
     def loop(self):
         while not self.stop.is_set():
@@ -570,14 +588,19 @@ class Bridge:
                 res = self.api("GET", "/api/bridge/next")
                 if res.get("events_seq") is not None:
                     self.queue_events(res["events_seq"])
-                if res.get("want_thumbs"):
-                    self.send_previews(res["want_thumbs"])
+                if res.get("legacy_files"):
+                    self.publish_legacy(res["legacy_files"], res.get("print_folder") or "print_jobs")
                 if res.get("job"):
                     self.run_job(res["job"])
                     continue
                 st = res.get("status") or {}
-                self.set_status("idle", f"Online{' · DRY RUN' if self.dry_run else ''} · printer {st.get('print_status') or '?'}"
-                                        f" · plate {'clear' if st.get('plate_clear') == 'on' else 'not clear'}")
+                if not self.share_ok():
+                    self.set_status("error", f"HA's share isn't reachable at {self.cfg['share_root'] or '(unknown)'}: no prints")
+                elif res.get("usable") is False:
+                    self.set_status("error", "The app doesn't give this bridge prints (see the page's Print bridge line)")
+                else:
+                    self.set_status("idle", f"Online{' · DRY RUN' if self.dry_run else ''} · printer {st.get('print_status') or '?'}"
+                                            f" · plate {'clear' if st.get('plate_clear') == 'on' else 'not clear'}")
             except Exception as err:  # noqa: BLE001
                 log.warning("Poll failed: %s", err)
                 self.set_status("error", f"Can't reach Printer Share: {err}"[:120])
@@ -678,7 +701,6 @@ def run():
     threading.Thread(target=b.notifier, daemon=True).start()
     sys.path.insert(0, HERE)
     threading.Thread(target=b.plate_watcher, daemon=True).start()
-    threading.Thread(target=b.files_loop, daemon=True).start()
 
     import pystray
     from pystray import Menu, MenuItem as Item

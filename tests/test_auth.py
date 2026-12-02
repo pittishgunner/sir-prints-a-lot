@@ -178,6 +178,12 @@ class FakeQueue:
         self.calls.append(({"op": "print", "id": iid}, by))
         return {"id": iid, "title": "Cube"}
 
+    def set_thumb(self, path, name, top=None):
+        return 0
+
+    def attach_files(self, match):
+        return 0
+
 
 class FakeNotes:
     def __init__(self):
@@ -210,6 +216,9 @@ class FakeHist:
     def entries(self):
         return [{"id": "c1", "title": "Cube"}]
 
+    async def _save_thumb(self, body):
+        return None
+
     def queue_view(self):
         return {"queued": [], "printing": [], "done": []}
 
@@ -222,7 +231,13 @@ async def http_tests():
     app["auth"] = A.Auth(DB, "alex", "changed-pass-xyz", "Alex")
     app["bridge_token"] = "T" * 64
     app["history"] = FakeHist()
-    app["pcfiles"] = None
+    import zipfile
+    from printfiles import PrintFiles
+    share = SCRATCH / "share_auth"
+    (share / "print_jobs").mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(share / "print_jobs" / "job.3mf", "w") as z:
+        z.writestr("Metadata/plate_1.png", b"x")
+    app["printfiles"] = PrintFiles(DB, share)
     for path, h in (("/login", server.login_page), ("/account", server.account_page), ("/api/me", server.me),
                     ("/api/account", server.account_get), ("/api/users", server.users_get), ("/logout", server.logout),
                     ("/", server.index), ("/account.js", server.drawer_file), ("/api/queue", server.queue_get)):
@@ -338,9 +353,21 @@ async def http_tests():
     # Token (pshare): keeps file, can't print, can't touch users.
     tokh = {"X-Bridge-Token": "T" * 64}
     tc = await client()
-    r = await tc.post("/api/queue", json={"op": "add", "title": "Job", "file": r"E:\Bambu\print_jobs\job.3mf"}, headers=tokh)
+    r = await tc.post("/api/queue", json={"op": "add", "title": "Job", "file": "print_jobs/job.3mf", "session": "s1"},
+                      headers={**tokh, "X-Bridge-Host": "PC-1"})
     call, by = app["history"].queue.calls[-1]
-    check(r.status == 200 and call.get("file") and by == "claude", "token add keeps file, by = claude")
+    check(r.status == 200 and call.get("file") == "print_jobs/job.3mf" and by == "claude" and call.get("session_host") == "PC-1",
+          "token add keeps a share file and the session's computer, by = claude")
+    n = len(app["history"].queue.calls)
+    r = await tc.post("/api/queue", json={"op": "add", "title": "Job", "file": r"E:\Bambu\print_jobs\job.3mf"}, headers=tokh)
+    check(r.status == 400 and "share" in await r.text() and len(app["history"].queue.calls) == n,
+          "2.10: a computer's own path is refused (pshare copies it to the share first)")
+    r = await tc.post("/api/queue", json={"op": "add", "title": "Job", "file": "print_jobs/nope.3mf"}, headers=tokh)
+    check(r.status == 400 and "not on HA's share" in await r.text(), "a share file that isn't there is refused")
+    r = await tc.post("/api/queue", json={"op": "add", "title": "Job", "file": "../etc/x.3mf"}, headers=tokh)
+    check(r.status == 400, "no way out of the share")
+    r = await viewer.post("/api/queue", json={"op": "add", "title": "Box", "session_host": "fake"})
+    check("session_host" not in app["history"].queue.calls[-1][0], "the page can't set session_host")
     r = await tc.post("/api/queue", json={"op": "print", "id": "q1"}, headers=tokh)
     check(r.status == 403, "token can't press ▶")
     r = await tc.get("/api/users", headers=tokh)

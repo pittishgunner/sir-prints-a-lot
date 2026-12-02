@@ -238,13 +238,21 @@ actions:
             target: {entity_id: input_button.printer_auto_start_cancel}
 ```
 
-## 7. On the PC (optional)
+## 7. On the PC or Mac (optional)
 
 Clone this repository, copy `local.example.json` to `local.json` and fill it in.
 Then `tools/pshare/pshare.py` (comments, queue, spools from a Claude session),
 the print bridge (▶ prints through Bambu Studio: `bridge/install.ps1` on Windows,
 `bridge/install_mac.sh` on a Mac, see `bridge/README.md`) and
 `tools/mirror_print_files.ps1` (shared print files, Windows) work for your Home Assistant.
-On a Mac, mount the `config` share in Finder (Go → Connect to Server →
-`smb://<HA address>/config`): the tools read the token from `/Volumes/config`.
+On a Mac, mount the `config` and `share` shares in Finder (Go → Connect to Server →
+`smb://<HA address>/config`, then `.../share`) and add them to Login Items: the
+tools read the token from `/Volumes/config`, print files are on `/Volumes/share`.
+
+**Print files (2.10)**: everything ▶ prints lives on Home Assistant's `share`, in
+the folder named by the option `print_folder` (default `print_jobs`, created by the
+first file). `pshare.py queue add ... --file <local .3mf>` copies a file there; the
+app reads it itself (details, previews, re-prints also find the downloads in
+`printer_files`). Any computer that runs the print bridge and has the share
+mounted can print: run it on more than one if you like (the page lists each).
 Moving from another printer app: `tools/import_app/import_app.py`.

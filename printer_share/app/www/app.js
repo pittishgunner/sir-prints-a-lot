@@ -845,13 +845,13 @@ function histRow(e) {
 }
 
 // Re-print: the past print goes to the end of "Up next" with its picture,
-// filaments, time and cost. ▶ can send it when its .3mf is on the PC.
+// filaments, time and cost. ▶ can send it when its .3mf is on HA's share.
 function reprintButton(e) {
     const b = el('button', 'rp' + (e.queued ? ' on' : ''), e.queued ? '✓' : '↻');
     b.type = 'button';
     b.title = e.queued ? 'In the queue (Up next). Click to add it once more.'
-        : e.on_pc ? 'Re-print: add to the queue. Its .3mf is on the PC, so ▶ can send it.'
-        : 'Re-print: add to the queue. No .3mf for it on the PC: start it from Bambu Handy.';
+        : e.on_share ? 'Re-print: add to the queue. Its .3mf is on the share, so ▶ can send it.'
+        : 'Re-print: add to the queue. No .3mf for it on the share: start it from Bambu Handy.';
     b.addEventListener('click', async ev => {
         ev.stopPropagation();
         if (e.queued && !confirm(`"${(e.title || 'This print').replace(/_/g, ' ')}" is already in the queue. Add it once more?`)) return;
@@ -1267,7 +1267,7 @@ const fmtDur = secs => {
 let lastQueue = null, dragging = null, queueTimer = null;
 let lastQKey = null;
 const IN_FLIGHT = ['requested', 'claimed', 'opening', 'slicing', 'ready', 'sending'];
-const PRINT_LABEL = {requested: 'Waiting for the PC…', claimed: 'PC picked it up…', opening: 'Opening in Bambu Studio…',
+const PRINT_LABEL = {requested: 'Waiting for a print bridge…', claimed: 'A print bridge picked it up…', opening: 'Opening in Bambu Studio…',
                      slicing: 'Slicing…', ready: 'Checking the send dialog…', sending: 'Sending to the printer…',
                      sent: 'Sent to the printer', started: 'Started', refused: 'Not sent', failed: 'Failed',
                      cancelled: 'Cancelled'};
@@ -1275,10 +1275,12 @@ const PRINT_LABEL = {requested: 'Waiting for the PC…', claimed: 'PC picked it 
 // Why the Print button is off (empty = can print).
 function printBlockers(it, v) {
     const why = [];
-    if (!it.file_name) why.push(it.from_run || it.design_id ? 'no .3mf for it on the PC (start it from Bambu Handy)'
-                                            : 'no file attached (Claude sessions add the .3mf path)');
+    if (!it.file_name) why.push(it.from_run || it.design_id ? 'no .3mf for it on the share (start it from Bambu Handy)'
+                                            : 'no file attached (Claude sessions add the .3mf)');
+    else if (it.file_state === 'legacy') why.push('its file is still on one computer (a print bridge 1.6 there copies it to the share)');
+    else if (it.file_state === 'missing') why.push('its file is not on the share any more');
     else if ((it.fileinfo || {}).plates > 1) why.push(`the file has ${it.fileinfo.plates} plates and the bridge prints single-plate files only`);
-    if (!(v.bridge || {}).online) why.push('the print bridge on the PC is offline');
+    if (!(v.bridge || {}).online) why.push((v.bridge || {}).problem || 'no print bridge is online');
     if (lastStatus.online !== 'on') why.push('the printer is offline');
     if (ACTIVE.includes(lastStatus.print_status)) why.push('the printer is busy');
     if (lastStatus.plate_clear !== 'on') why.push("the plate isn't marked clear");
@@ -1402,10 +1404,15 @@ function renderQueue(v) {
     }
     const br = v.bridge || {};
     const bEl = $('q-bridge');
-    bEl.textContent = br.online ? `Print bridge online${br.host ? ` (${br.host})` : ''}` : 'Print bridge offline';
+    // 2.10: any computer running a print bridge can send prints; each one is listed in the tooltip.
+    const others = (br.bridges || []).filter(b => b.online && !b.usable);
+    bEl.textContent = br.online ? `Print bridge online${br.host ? ` (${br.host})` : ''}${others.length ? ' ⚠' : ''}`
+        : (others.length ? 'Print bridge can’t print' : 'Print bridge offline');
     bEl.className = 'qbridge' + (br.online ? ' on' : '');
-    bEl.title = br.online ? 'The PC that sends prints through Bambu Studio is running.'
-        : 'Printing from this page needs the print bridge running on the PC with Bambu Studio.';
+    bEl.title = [br.online ? 'A computer that sends prints through Bambu Studio is running.'
+                           : 'Printing from this page needs a print bridge running on a computer with Bambu Studio.',
+                 ...(br.bridges || []).map(b => `${b.host}: ${b.usable ? 'ready' : b.online ? b.why : 'offline'}`
+                     + `${b.version ? ` · bridge ${b.version}` : ''}${b.studio ? ` · Studio ${b.studio}` : ''}`)].join('\n');
     renderAuto(v.autostart || {});
     const flight = queued.find(it => IN_FLIGHT.includes((it.print || {}).state));
     clearTimeout(queueTimer);
@@ -1454,7 +1461,7 @@ function renderQueue(v) {
             pic.addEventListener('click', () => openLightbox(big, title, it.link || null, run.profile || mw.profile || null));
         } else {
             pic.append(it.file_name ? '3MF' : '—');
-            pic.title = it.file_name ? 'The preview comes from the PC in a few seconds (when the print bridge runs).' : 'No preview';
+            pic.title = it.file_name ? 'The preview is read from the .3mf on the share within 2 minutes.' : 'No preview';
             pic.disabled = true;
         }
 
@@ -1503,7 +1510,7 @@ function renderQueue(v) {
             meta.push(el('span', '', `↻ of ${run.start ? dayClock(toDate(run.start)) : 'an earlier print'} ${mark}`));
         }
         if (it.file_name) meta.push(el('span', '', it.file_name));
-        else if (it.from_run || it.design_id) meta.push(el('span', 'warn', 'no .3mf on the PC: start it from Bambu Handy'));
+        else if (it.from_run || it.design_id) meta.push(el('span', 'warn', 'no .3mf on the share: start it from Bambu Handy'));
         if (it.link) {
             const a = el('a', '', /makerworld\.com/.test(it.link) ? 'MakerWorld ↗' : 'link ↗');
             a.href = it.link; a.target = '_blank'; a.rel = 'noopener noreferrer';
@@ -1564,13 +1571,13 @@ function renderQueue(v) {
                 const why = printBlockers(it, v);
                 const pb = el('button', 'pbtn', '▶'); pb.type = 'button';
                 pb.disabled = why.length > 0;
-                pb.title = why.length ? `Can't print: ${why.join(', ')}.` : `Print "${it.title}" now (Bambu Studio on the PC sends it)`;
+                pb.title = why.length ? `Can't print: ${why.join(', ')}.` : `Print "${it.title}" now (Bambu Studio on ${(v.bridge || {}).host || 'a print bridge computer'} sends it)`;
                 pb.addEventListener('click', async () => {
                     const pw = lastStatus.plate_wash || {};
                     // Never blocks: a due plate wash is only a warning (2.7).
                     const washWarn = pw.due ? `\n\n⚠ The plate is due a wash (${pw.reasons.join(', ')} since the last wash). `
                         + 'Wash it first if you can, then press Plate washed.' : '';
-                    if (!confirm(`Print "${it.title}" now?\n\nFile: ${it.file_name}\nThe PC opens it in Bambu Studio, slices it and sends it to the printer.${washWarn}`)) return;
+                    if (!confirm(`Print "${it.title}" now?\n\nFile: ${it.file_name}\nA print bridge computer opens it in Bambu Studio, slices it and sends it to the printer.${washWarn}`)) return;
                     pb.disabled = true;
                     try {
                         const resp = await fetch('api/queue', {method: 'POST', headers: {'Content-Type': 'application/json'},

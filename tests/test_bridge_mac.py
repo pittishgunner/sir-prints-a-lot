@@ -187,6 +187,53 @@ finally:
     bridge.LOCAL.clear()
     bridge.LOCAL.update(saved[3])
 
+# ---------------------------------------------------------------- bridge 1.6: prints from HA's share
+print("== bridge 1.6: copy from the share, older items' files, plate watcher")
+import shutil  # noqa: E402
+import zipfile  # noqa: E402
+with tempfile.TemporaryDirectory() as tmp:
+    share = os.path.join(tmp, "share")
+    os.makedirs(os.path.join(share, "print_jobs"))
+    with zipfile.ZipFile(os.path.join(share, "print_jobs", "cube.3mf"), "w") as z:
+        z.writestr("Metadata/plate_1.png", b"x")
+    pc_file = os.path.join(tmp, "pc", "old.3mf")
+    os.makedirs(os.path.dirname(pc_file))
+    shutil.copyfile(os.path.join(share, "print_jobs", "cube.3mf"), pc_file)
+    b = bridge.Bridge.__new__(bridge.Bridge)
+    b.cfg = {**bridge.DEFAULTS, "share_root": share, "heartbeat_s": 3600, "printer_name": "P"}
+    b.host, b.dry_run, b.studio_version, b.job_title = "PC-1", True, "?", None
+    b.set_status = lambda *a: None
+    b._studio_version = lambda: "?"
+    calls, studio = [], []
+    b.api = lambda method, path, body=None, timeout=20: (calls.append((method, path, body))
+                                                        or ({"items": []} if path == "/api/admin/queue" else {}))
+    b.report = lambda item, state, message="", details=None: calls.append(("report", state, message))
+    b.studio = lambda action, timeout, **kw: (studio.append((action, kw.get("file"), os.path.isfile(kw.get("file") or "")))
+                                              or {"ok": False, "error": "no Studio here", "pid": None})
+    real_here = bridge.HERE
+    bridge.HERE = tmp
+    try:
+        check(b.share_ok(), "share reachable")
+        b.run_job({"id": "q1", "title": "cube", "file": "print_jobs/cube.3mf"})
+        check(studio and studio[0][0] == "prepare" and studio[0][1].startswith(os.path.join(tmp, "jobs", "q1"))
+              and studio[0][2], f"Studio opens a local copy in jobs/<id> -> {studio[:1]}")
+        check(not os.path.exists(os.path.join(tmp, "jobs", "q1")), "the copy is removed afterwards")
+        check(("report", "failed", "no Studio here") in calls, "the driver's failure is reported")
+        calls.clear()
+        b.run_job({"id": "q2", "title": "gone", "file": "print_jobs/gone.3mf"})
+        check(calls and calls[-1][1] == "refused" and "gone.3mf" in calls[-1][2] and share not in calls[-1][2],
+              f"a file missing on the share: refused, by name only -> {calls[-1:]}")
+        calls.clear()
+        b.publish_legacy([{"id": "q_old", "file": pc_file}, {"id": "q_mac", "file": "/Users/x/other.3mf"}], "print_jobs")
+        edits = [c for c in calls if c[1] == "/api/queue"]
+        check(edits == [("POST", "/api/queue", {"op": "edit", "id": "q_old", "file": "print_jobs/old.3mf"})]
+              and os.path.isfile(os.path.join(share, "print_jobs", "old.3mf")),
+              "an older item's file on this computer is copied and the item pointed there; another computer's is left")
+        b.cfg["share_root"] = os.path.join(tmp, "nope")
+        check(not b.share_ok(), "share not mounted: the bridge says so (and gets no prints)")
+    finally:
+        bridge.HERE = real_here
+
 check(bridge.parse_boottime("{ sec = 1764320000, usec = 123456 } Fri Nov 28 10:00:00 2026") == 1764320000.0,
       "kern.boottime parsed")
 check(bridge.parse_boottime("") is None and bridge.parse_boottime("garbage") is None, "unparseable boot time -> None")

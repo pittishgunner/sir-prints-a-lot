@@ -352,7 +352,7 @@ class Queue(JsonFile):
                     raise ValueError("link must start with http(s)://")
                 item = {"id": f"q{int(time.time() * 1000)}", "title": title, "note": text("note", MAX_NOTE),
                         "link": link, "by": text("by", 40) or by, "added": now_iso(), "status": "queued"}
-                for k, limit in (("file", 500), ("session", 80), ("project", 16)):
+                for k, limit in (("file", 500), ("session", 80), ("session_host", 80), ("project", 16)):
                     if text(k, limit):
                         item[k] = text(k, limit)
                 if minutes():
@@ -406,12 +406,14 @@ class Queue(JsonFile):
                     if link and not re.match(r"^https?://", link):
                         raise ValueError("link must start with http(s)://")
                     it["link"] = link
-                for k, limit in (("file", 500), ("session", 80), ("project", 16)):
+                for k, limit in (("file", 500), ("session", 80), ("session_host", 80), ("project", 16)):
                     if k in body:
                         if text(k, limit):
                             it[k] = text(k, limit)
                         else:
                             it.pop(k, None)
+                if "session" in body and not text("session", 80):
+                    it.pop("session_host", None)     # no session: no computer to tell
                 if "minutes" in body:
                     m = minutes()
                     if m:
@@ -526,8 +528,9 @@ class Queue(JsonFile):
             return dict(it)
         return self.write(mutate)
 
-    def claim(self) -> dict | None:
-        """The bridge asks for work: the requested item, now 'claimed'."""
+    def claim(self, host: str | None = None) -> dict | None:
+        """A bridge asks for work: the requested item, now 'claimed' by that
+        bridge's host (re-checked inside the write, so two bridges never get the same item)."""
         it = next((i for i in self.items() if (i.get("print") or {}).get("state") == "requested"), None)
         if not it:
             return None
@@ -536,12 +539,36 @@ class Queue(JsonFile):
         def mutate(data):
             for i in data["items"]:
                 if i.get("id") == iid and (i.get("print") or {}).get("state") == "requested":
-                    i["print"] = {**i["print"], "state": "claimed", "at": now_iso()}
+                    i["print"] = {**i["print"], "state": "claimed", "at": now_iso(), "host": host}
                     return dict(i)
             return None
         return self.write(mutate)
 
-    def report(self, iid: str, state: str, message: str = "", details: dict | None = None) -> dict:
+    def expire_stale(self, alive) -> list[dict]:
+        """Prints a bridge was working on when it stopped answering -> 'failed',
+        so they don't block every later print. `alive(host)` -> bool."""
+        def stale(i):
+            pr = i.get("print") or {}
+            return pr.get("state") in IN_FLIGHT[1:] and not alive(pr.get("host"))
+        if not any(stale(i) for i in self.items()):
+            return []
+
+        def mutate(data):
+            out = []
+            for i in data["items"]:
+                if stale(i):
+                    who = i["print"].get("host") or "the computer"
+                    i["print"] = {**i["print"], "state": "failed", "at": now_iso(),
+                                  "message": f"The print bridge on {who} stopped answering while it worked on this. "
+                                             "Check Bambu Studio there before pressing ▶ again."}
+                    out.append(dict(i))
+            return out
+        return self.write(mutate)
+
+    def report(self, iid: str, state: str, message: str = "", details: dict | None = None,
+               host: str | None = None) -> dict:
+        """A step of a print, from the bridge that claimed it (another bridge's
+        report is refused; `host` None = the app itself)."""
         if state not in PRINT_STATES:
             raise ValueError("bad state")
 
@@ -550,6 +577,8 @@ class Queue(JsonFile):
             if it is None:
                 raise KeyError("no such item")
             pr = dict(it.get("print") or {})
+            if host and pr.get("host") and pr["host"] != host:
+                raise ValueError(f"the print bridge on {pr['host']} is working on this item")
             pr.update(state=state, at=now_iso(), message=str(message or "")[:1000])
             if details:
                 pr["details"] = {**(pr.get("details") or {}), **{k: v for k, v in details.items() if k in (

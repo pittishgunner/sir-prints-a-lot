@@ -38,16 +38,19 @@ What a logged-in user can reach:
                     opens every other /api/ endpoint (except pressing print).
 Data lives in MariaDB (db.py), read-only JSON copies in /config/printer_share/export.
 
-Print bridge: a script on the PC that runs Bambu Studio (the repo's
-bridge/). A queue item's "Print" button records a request; the bridge
-polls /api/bridge/next, opens the item's 3MF in its own Studio window, slices,
-reads the Send dialog, presses Send and reports each step. Studio signs the
-command itself, so the printer stays in cloud mode. The bridge authenticates
-with the token in /config/printer_share/bridge_token.txt (created here; the
-PC reads it over Samba) and only from the LAN (no Cloudflare header).
-The bridge also sends the list of .3mf files on the PC (pcfiles.py) and, on
-request, a file's preview; that is what "Re-print" on a history entry and the
-queue's details use.
+Print bridge: a script on a PC or Mac that runs Bambu Studio (the repo's
+bridge/). A queue item's "Print" button records a request; a bridge polls
+/api/bridge/next, copies the item's 3MF from HA's share to its own disk, opens
+it in its own Studio window, slices, reads the Send dialog, presses Send and
+reports each step. Studio signs the command itself, so the printer stays in
+cloud mode. A bridge authenticates with the token in
+/config/printer_share/bridge_token.txt (created here; the computer reads it over
+Samba) and only from the LAN (no Cloudflare header).
+Print files (2.10, printfiles.py): queue items name a .3mf on HA's share
+("print_jobs/x.3mf"), which the app reads itself (details, previews, re-prints),
+so ANY online bridge can print any item: several computers may run one, each
+known by its host name (BRIDGES). A bridge older than BRIDGE_MIN, or one that
+can't reach the share, gets no jobs.
   /api/graph        recorder history of temperatures, AMS humidity and plug power (sparklines, charts)
   /api/thumb/NAME   a history thumbnail
   /api/files        the shared print files (see files.py)
@@ -89,7 +92,7 @@ import db as dbmod
 import stores
 from files import SharedFiles
 from history import History, NOZZLE_STEADY
-from pcfiles import PcFiles
+from printfiles import PrintFiles, is_share_path
 from plate import Plate
 import makerworld
 from swaps import Swaps
@@ -122,8 +125,15 @@ AUTOSTART_SECONDS = 30
 HA_API = "http://supervisor/core/api"
 
 BRIDGE_TOKEN_FILE = Path("/homeassistant/printer_share/bridge_token.txt")
-BRIDGE = {"seen": 0.0, "info": {}}
+# Print bridges (2.10): host name -> {"seen", "version", "studio", "share": bool}. More
+# than one computer may run a bridge; any of them that is online, recent enough
+# and reaches the share takes the next print.
+BRIDGES: dict[str, dict] = {}
+BRIDGE = {"plate_auto": None, "watcher": None}     # the camera's last "empty"; the host that watches the plate
 BRIDGE_ONLINE_S = 90
+BRIDGE_MIN = (1, 6)
+# Folder on HA's share for queued print files (printfiles.py); the downloads folder comes second.
+PRINT_FOLDER = (OPTIONS.get("print_folder") or "print_jobs").strip().strip("/\\") or "print_jobs"
 
 
 def bridge_token() -> str:
@@ -650,12 +660,12 @@ async def cover(request: web.Request) -> web.Response:
 
 async def history(request: web.Request) -> web.Response:
     view = request.app["history"].view()
-    files, pc = request.app["files"], request.app["pcfiles"]
+    files, pf = request.app["files"], request.app["printfiles"]
     queued = {i.get("from_run") for i in request.app["history"].queue.queued() if i.get("from_run")}
     for e in view["entries"]:
         e["file"] = files.match(e.get("title"))
-        # Re-print: is the .3mf on the PC (then ▶ works) and is it queued already?
-        e["on_pc"] = bool(pc.match(e.get("title")))
+        # Re-print: is the .3mf on HA's share (then ▶ works) and is it queued already?
+        e["on_share"] = bool(pf.match(e.get("title")))
         if e.get("id") in queued:
             e["queued"] = True
     return web.json_response(view, headers={"Cache-Control": "no-store"})
@@ -751,8 +761,10 @@ async def project_op(request: web.Request) -> web.Response:
 
 
 async def admin_queue(request: web.Request) -> web.Response:
-    """The queue with file and session (viewers never get these)."""
-    return web.json_response(request.app["history"].queue.load(), headers={"Cache-Control": "no-store"})
+    """The queue with file and session (viewers never get these), and the
+    share folder queued files go to (2.10: pshare copies a local file there)."""
+    return web.json_response({**request.app["history"].queue.load(), "print_folder": PRINT_FOLDER},
+                             headers={"Cache-Control": "no-store"})
 
 
 async def admin_prints(request: web.Request) -> web.Response:
@@ -948,12 +960,90 @@ async def run_op(request: web.Request) -> web.Response:
 ACTIVE = {"running", "prepare", "pause", "init", "slicing"}
 
 
+def _version(v: str | None) -> tuple:
+    try:
+        return tuple(int(x) for x in str(v or "").split(".")[:3])
+    except ValueError:
+        return ()
+
+
+def bridge_hosts(now: float | None = None) -> list[dict]:
+    """Every print bridge heard from in the last day: online, usable (may take a
+    print), and why not when it is online but can't."""
+    now = now or time.time()
+    out = []
+    for host, b in sorted(BRIDGES.items()):
+        age = now - b.get("seen", 0)
+        if age > 86400:
+            continue
+        online = age < BRIDGE_ONLINE_S
+        why = None
+        if _version(b.get("version")) < BRIDGE_MIN:
+            why = f"needs print bridge {'.'.join(map(str, BRIDGE_MIN))} or newer (runs {b.get('version') or '?'})"
+        elif not b.get("share"):
+            why = "can't reach HA's share"
+        out.append({"host": host, "online": online, "usable": online and not why, "why": why,
+                    "version": b.get("version"), "studio": b.get("studio"), "seen": round(b.get("seen", 0))})
+    return out
+
+
+def usable_bridges() -> list[str]:
+    return [b["host"] for b in bridge_hosts() if b["usable"]]
+
+
+def no_bridge_reason() -> str:
+    """What to show when no bridge may take a print."""
+    online = [b for b in bridge_hosts() if b["online"]]
+    if online:
+        return "; ".join(f"the print bridge on {b['host']} {b['why']}" for b in online)
+    return "no print bridge is online"
+
+
+def plate_watcher() -> str | None:
+    """The one online bridge that watches the plate on the camera; it keeps the
+    job while it stays online, so two computers don't both ask the camera."""
+    hosts = bridge_hosts()
+    # A usable (1.6+) bridge first: it also relays the notifications nobody else is named for.
+    pick = [b["host"] for b in hosts if b["usable"]] or [b["host"] for b in hosts if b["online"]]
+    if BRIDGE["watcher"] not in pick:
+        BRIDGE["watcher"] = max(pick, key=lambda h: BRIDGES[h]["seen"]) if pick else None
+    return BRIDGE["watcher"]
+
+
 def bridge_info() -> dict:
-    seen = BRIDGE["seen"]
+    hosts = bridge_hosts()
+    usable = [b for b in hosts if b["usable"]]
     auto = BRIDGE.get("plate_auto") or {}
-    return {"online": time.time() - seen < BRIDGE_ONLINE_S, "seen": round(seen) if seen else None,
-            "plate_auto_at": round(auto["at"]) if auto.get("at") else None, "plate_auto_reason": auto.get("reason"),
-            **{k: BRIDGE["info"].get(k) for k in ("host", "version", "studio")}}
+    return {"online": bool(usable), "host": ", ".join(b["host"] for b in usable) or None,
+            "problem": None if usable else no_bridge_reason(),
+            "bridges": [{k: b[k] for k in ("host", "online", "usable", "why", "version", "studio")} for b in hosts],
+            "version": usable[0]["version"] if usable else None, "studio": usable[0]["studio"] if usable else None,
+            "plate_auto_at": round(auto["at"]) if auto.get("at") else None, "plate_auto_reason": auto.get("reason")}
+
+
+def file_state(pf, path: str | None) -> str | None:
+    """A queue item's file: "share" (printable), "missing" (named but not on the
+    share), "legacy" (a computer's own path from before 2.10, not published yet)."""
+    if not path:
+        return None
+    if not is_share_path(path):
+        return "legacy"
+    return "share" if pf.info(path) or pf.exists(path) else "missing"
+
+
+def file_problem(pf, path: str | None) -> str | None:
+    """Why ▶ can't print this item's file (None = it can)."""
+    st = file_state(pf, path)
+    if st is None:
+        return "it has no .3mf on HA's share (start it from Bambu Handy)"
+    if st == "legacy":
+        return "its file is still on one computer: a print bridge 1.6 there copies it to HA's share by itself"
+    if st == "missing":
+        return "its file is not on HA's share any more"
+    info = pf.info(path)
+    if info and (info.get("plates") or 1) > 1:
+        return f"the file has {info['plates']} plates and the bridge prints single-plate files only"
+    return None
 
 
 def queue_payload(app) -> dict:
@@ -961,12 +1051,13 @@ def queue_payload(app) -> dict:
     session name or the file's folder, which can be private; the bridge gets
     full items through its own API."""
     out = app["history"].queue_view()
-    pc = app["pcfiles"]
+    pf = app["printfiles"]
     for key in ("queued", "printing", "done"):
-        out[key] = [{**{k: v for k, v in it.items() if k not in ("session", "file")},
+        out[key] = [{**{k: v for k, v in it.items() if k not in ("session", "session_host", "file")},
                      "file_name": it["file"].replace(chr(92), "/").split("/")[-1] if it.get("file") else None,
-                     # plates / time / grams / colours of the .3mf, from the bridge's file list
-                     "fileinfo": PcFiles.public(pc.info(it.get("file")))}
+                     "file_state": file_state(pf, it.get("file")),
+                     # plates / time / grams / colours of the .3mf on the share
+                     "fileinfo": PrintFiles.public(pf.info(it.get("file")))}
                     for it in out[key]]
     out["projects"] = app["history"].projects.view()
     out["bridge"] = bridge_info()
@@ -978,8 +1069,8 @@ async def print_blockers(app) -> list[str]:
     """Why a print can't be sent right now (empty = OK)."""
     st = await current_status(app)
     why = []
-    if not bridge_info()["online"]:
-        why.append("the print bridge on the PC is offline")
+    if not usable_bridges():
+        why.append(no_bridge_reason())
     if st.get("online") != "on":
         why.append("the printer is offline")
     if st.get("print_status") in ACTIVE:
@@ -999,11 +1090,29 @@ async def queue_op(request: web.Request) -> web.Response:
     body = await json_body(request)
     hist = request.app["history"]
     by = who(request)
+    pf = request.app["printfiles"]
+    body.pop("session_host", None)
     if not request.get("claude"):
-        # Only Claude sessions (token) attach a PC file path, a session or
-        # their own "by"; from the page, ▶ could otherwise print any path.
+        # Only Claude sessions (token) attach a file, a session or their own
+        # "by"; from the page, ▶ could otherwise print any file.
         for k in ("file", "session", "by"):
             body.pop(k, None)
+    elif body.get("op") in ("add", "edit"):
+        if body.get("file"):
+            # 2.10: a file on HA's share, by its path there ("print_jobs/x.3mf"); pshare
+            # copies a computer's own file there first. Checked now, not at ▶.
+            f = str(body["file"]).strip()
+            if not is_share_path(f):
+                raise web.HTTPBadRequest(text="file must be a .3mf on HA's share, named by its path there "
+                                              "(e.g. print_jobs/cube.3mf); pshare.py copies a local file there (update pshare)")
+            if not pf.exists(f):
+                raise web.HTTPBadRequest(text=f"{f} is not on HA's share")
+            body["file"] = f
+        if body.get("session"):
+            # The computer the Claude session runs on: only its bridge tells it what happened.
+            host = str(request.headers.get("X-Bridge-Host") or "").strip()[:80]
+            if host:
+                body["session_host"] = host
     need(request, "print" if body.get("op") in ("print", "print_cancel") else "queue.edit")
     if body.get("op") == "reprint":
         # {"op": "reprint", "run": "<history id>"}: the past print goes to the end of the queue.
@@ -1011,11 +1120,10 @@ async def queue_op(request: web.Request) -> web.Response:
         entry = next((e for e in hist.entries() if run and run in (e.get("id"), e.get("local_id"))), None)
         if entry is None:
             raise web.HTTPNotFound(text="no such print")
-        pc = request.app["pcfiles"]
-        f = pc.match(entry.get("title"))
+        f = pf.match(entry.get("title"))
         item = await asyncio.to_thread(hist.queue.add_reprint, entry, by, f["path"] if f else None,
-                                       pc.thumb(f["path"]) if f and not entry.get("thumb") else None)
-        log.info("Queue reprint of %s (%s) by %s (%s)", entry["id"], "file on the PC" if f else "no file", by, client_ip(request))
+                                       pf.thumb(f["path"]) if f and not entry.get("thumb") else None)
+        log.info("Queue reprint of %s (%s) by %s (%s)", entry["id"], "file on the share" if f else "no file", by, client_ip(request))
         await audit(request, "queue reprint", entry.get("title") or entry["id"])
         asyncio.create_task(hist.publish(force=True))
         return web.json_response({**queue_payload(request.app), "added": item["id"]})
@@ -1027,9 +1135,9 @@ async def queue_op(request: web.Request) -> web.Response:
             if body["op"] == "print":
                 why = await print_blockers(request.app)
                 it = next((i for i in hist.queue.items() if i.get("id") == iid), None)
-                info = request.app["pcfiles"].info((it or {}).get("file"))
-                if info and (info.get("plates") or 1) > 1:
-                    why.append(f"the file has {info['plates']} plates and the bridge prints single-plate files only")
+                bad = file_problem(pf, (it or {}).get("file")) if it else None
+                if bad:
+                    why.append(bad)
                 if why:
                     raise web.HTTPConflict(text="Can't print: " + ", ".join(why) + ".")
                 item = await asyncio.to_thread(hist.queue.request_print, iid, by)
@@ -1074,6 +1182,8 @@ async def queue_op(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text=str(err))
     if body.get("op") in ("add", "edit", "remove"):
         await asyncio.to_thread(hist.projects.drop_unused, hist.queue.items())
+    if body.get("file"):
+        await refresh_print_files(request.app)       # its details and previews at once
     log.info("Queue %s by %s (%s)", body.get("op"), by, client_ip(request))
     if body.get("op") != "order":     # reordering isn't worth a log line
         await audit(request, f"queue {body.get('op')}", str(body.get("title") or before.get(str(body.get("id") or "")) or ""))
@@ -1135,19 +1245,17 @@ def autostart_blockers(item: dict | None, items: list[dict], st: dict, pc) -> li
         return ["the queue is empty"]
     why = []
     pr = (item.get("print") or {}).get("state")
-    info = pc.info(item.get("file"))
-    if not item.get("file"):
-        why.append("#1 has no .3mf on the PC (start it from Bambu Handy, or move a printable one up)")
-    elif info and (info.get("plates") or 1) > 1:
-        why.append(f"#1's file has {info['plates']} plates (the bridge prints single-plate files only)")
+    bad = file_problem(pc, item.get("file"))
+    if bad:
+        why.append(f"#1 can't be printed from here: {bad}" + (", or move a printable one up" if not item.get("file") else ""))
     if pr in ("refused", "failed", "cancelled"):
         why.append("#1's last attempt was not sent: press ▶ to try it again")
     if pr in ("sent", "started"):
         why.append("#1 was just sent and hasn't started yet")
     if any((i.get("print") or {}).get("state") in stores.IN_FLIGHT for i in items):
         why.append("a print is being sent")
-    if not bridge_info()["online"]:
-        why.append("the print bridge on the PC is offline")
+    if not usable_bridges():
+        why.append(no_bridge_reason())
     if st.get("online") != "on":
         why.append("the printer is offline")
     if st.get("print_status") in ACTIVE:
@@ -1189,7 +1297,7 @@ async def autostart_tick(app):
         return
     items = hist.queue.items()
     first = next((i for i in items if i.get("status") == "queued"), None)
-    why = autostart_blockers(first, items, vals, app["pcfiles"])
+    why = autostart_blockers(first, items, vals, app["printfiles"])
     AUTO["waiting"] = why[0] if why else None
     cd = AUTO["countdown"]
     if why:
@@ -1269,12 +1377,38 @@ async def autostart_op(request: web.Request) -> web.Response:
 
 # ---------------------------------------------------------------- print bridge API
 
-def _bridge_seen(request: web.Request):
-    BRIDGE["seen"] = time.time()
-    for k in ("host", "version", "studio"):
+def _bridge_seen(request: web.Request) -> str:
+    """Heartbeat of one bridge, known by its computer's host name; returns the host."""
+    host = str(request.headers.get("X-Bridge-Host") or "").strip()[:80] or "?"
+    b = BRIDGES.setdefault(host, {})
+    b["seen"] = time.time()
+    for k in ("version", "studio"):
         v = request.headers.get(f"X-Bridge-{k.capitalize()}")
         if v:
-            BRIDGE["info"][k] = v[:80]
+            b[k] = v[:80]
+    # 1.6+: "ok" when its mount of HA's share is there (bridges before 1.6 don't say: no jobs for them).
+    b["share"] = request.headers.get("X-Bridge-Share") == "ok"
+    return host
+
+
+STALE_S = 300     # a bridge that worked on a print and hasn't answered for 5 min: the print failed
+STARTED = time.time()
+
+
+def _bridge_alive(host: str | None) -> bool:
+    if host is None:          # claimed by a bridge before 1.6 (no host): left alone, as before
+        return True
+    b = BRIDGES.get(host)
+    if not b:                 # the app restarted meanwhile: give the bridge time to be heard again
+        return time.time() - STARTED < STALE_S
+    return time.time() - b.get("seen", 0) < STALE_S
+
+
+async def expire_stale_prints(hist):
+    for it in await asyncio.to_thread(hist.queue.expire_stale, _bridge_alive):
+        msg = it["print"]["message"]
+        log.warning("Bridge: %s -> failed: %s", it["id"], msg)
+        await asyncio.to_thread(hist.events.add, "failed", it, msg)
 
 
 async def bridge_status_payload(app) -> dict:
@@ -1284,104 +1418,105 @@ async def bridge_status_payload(app) -> dict:
 
 
 async def bridge_next(request: web.Request) -> web.Response:
-    """Heartbeat + the next job (a requested print, now claimed)."""
-    _bridge_seen(request)
-    hist = request.app["history"]
-    job = await asyncio.to_thread(hist.queue.claim)
+    """Heartbeat + the next job (a requested print, now claimed by this bridge),
+    who watches the plate, and queue items whose file is still on one computer
+    (from before 2.10): the bridge that has the file copies it to the share."""
+    host = _bridge_seen(request)
+    hist, pf = request.app["history"], request.app["printfiles"]
+    await expire_stale_prints(hist)
+    usable = host in usable_bridges()
+    job = await asyncio.to_thread(hist.queue.claim, host) if usable else None
     if job:
         why = await print_blockers(request.app)
+        bad = file_problem(pf, job.get("file"))
+        if bad:
+            why.append(bad)
         if why:
             # Things changed since the button was pressed.
             msg = "Not sent: " + ", ".join(why) + "."
             job = await asyncio.to_thread(hist.queue.report, job["id"], "refused", msg)
             await asyncio.to_thread(hist.events.add, "refused", job, msg)
             job = None
-    # Queue items with a file but no picture (or top view) yet: what the bridge sent
-    # for that file before goes on them; files it never sent are asked for.
-    pc = request.app["pcfiles"]
-    lacking = [i for i in hist.queue.items() if i.get("file") and i.get("status") != "done"
-               and (not i.get("thumb") or not i.get("thumb_top"))]
-    for path in {i["file"] for i in lacking if pc.thumb(i["file"])}:
-        await asyncio.to_thread(hist.queue.set_thumb, path, pc.thumb(path), pc.top(path))
-    want = pc.wanted([i["file"] for i in lacking])
+    legacy = [{"id": i["id"], "file": i["file"]} for i in hist.queue.items()
+              if usable and i.get("status") != "done" and i.get("file") and not is_share_path(i["file"])]
     return web.json_response({"job": job, "status": await bridge_status_payload(request.app),
-                              "events_seq": hist.events.load()["seq"], "want_thumbs": want})
-
-
-async def bridge_files(request: web.Request) -> web.Response:
-    """The .3mf files on the PC: {"files": [{path, size, mtime, plates, prediction,
-    weight, filaments: [{color, type, grams}]}]} (print_jobs first)."""
-    _bridge_seen(request)
-    body = await json_body(request)
-    pc, hist = request.app["pcfiles"], request.app["history"]
-    n = await asyncio.to_thread(pc.update, body.get("files") or [])
-    attached = await asyncio.to_thread(hist.queue.attach_files, lambda t: (pc.match(t) or {}).get("path"))
-    if attached:
-        log.info("Bridge file list: %d re-print(s) got their .3mf", attached)
-    return web.json_response({"ok": True, "files": n})
-
-
-async def bridge_thumb(request: web.Request) -> web.Response:
-    """A file's preview: {"path", "png": base64} or {"path", "error"}."""
-    _bridge_seen(request)
-    body = await json_body(request)
-    path = str(body.get("path") or "")
-    pc, hist = request.app["pcfiles"], request.app["history"]
-    if not any(i.get("file") == path for i in hist.queue.items()):
-        raise web.HTTPNotFound(text="no queue item has this file")
-    short = path.replace(chr(92), "/").split("/")[-1]
-    if body.get("error") or not body.get("png"):
-        pc.mark_failed(path)
-        log.info("Bridge: no preview for %s (%s)", short, str(body.get("error") or "empty")[:100])
-        return web.json_response({"ok": True})
-    try:
-        raw = base64.b64decode(str(body["png"]), validate=True)
-    except ValueError:
-        raise web.HTTPBadRequest(text="bad base64")
-    name = await hist._save_thumb(raw)
-    if not name:
-        pc.mark_failed(path)
-        raise web.HTTPBadRequest(text="not a PNG/JPEG/WebP image under 5 MB")
-    # The top view (bridge 1.3+): "" = the file has none. A bridge before 1.3 doesn't send the key:
-    # keep the picture, ask again in 30 min (pcfiles.wanted) instead of on every poll.
-    top = None
-    if "top" in body:
-        top = ""
-        if body.get("top"):
-            try:
-                top = await hist._save_thumb(base64.b64decode(str(body["top"]), validate=True)) or ""
-            except ValueError:
-                top = ""
-    else:
-        pc.mark_failed(path)
-    await asyncio.to_thread(pc.set_thumb, path, name, top)
-    n = await asyncio.to_thread(hist.queue.set_thumb, path, name, top or None)
-    log.info("Bridge: preview for %s%s -> %d item(s)", short, " + top view" if top else "", n)
-    return web.json_response({"ok": True, "thumb": name, "top": top or None})
+                              "events_seq": hist.events.load()["seq"], "host": host, "usable": usable,
+                              "plate_watcher": plate_watcher(), "print_folder": PRINT_FOLDER, "legacy_files": legacy})
 
 
 async def bridge_status(request: web.Request) -> web.Response:
     _bridge_seen(request)
     return web.json_response({**await bridge_status_payload(request.app),
-                              "blockers": await print_blockers(request.app)})
+                              "blockers": await print_blockers(request.app), "plate_watcher": plate_watcher()})
 
 
 async def bridge_report(request: web.Request) -> web.Response:
     """{"id", "state", "message", "details": {time, grams, printer, warnings, send_enabled}}"""
-    _bridge_seen(request)
+    host = _bridge_seen(request)
     body = await json_body(request)
     hist = request.app["history"]
     try:
         item = await asyncio.to_thread(hist.queue.report, str(body.get("id") or ""), str(body.get("state") or ""),
-                                       str(body.get("message") or ""), body.get("details") or None)
+                                       str(body.get("message") or ""), body.get("details") or None, host)
     except KeyError:
         raise web.HTTPNotFound(text="no such item")
     except ValueError as err:
-        raise web.HTTPBadRequest(text=str(err))
+        raise web.HTTPConflict(text=str(err))
     if item["print"]["state"] in ("sent", "refused", "failed"):
         await asyncio.to_thread(hist.events.add, item["print"]["state"], item, item["print"].get("message") or "")
-    log.info("Bridge: %s -> %s %s", item["id"], item["print"]["state"], item["print"].get("message") or "")
+    log.info("Bridge %s: %s -> %s %s", host, item["id"], item["print"]["state"], item["print"].get("message") or "")
     return web.json_response({"ok": True})
+
+
+# ---------------------------------------------------------------- print files on the share (2.10)
+
+async def refresh_print_files(app):
+    """Re-read the print files on HA's share, then give queue items their
+    previews and queued re-prints their file. Every 2 min (print_files_loop),
+    and at once when a Claude session gives an item a file."""
+    pf, hist = app["printfiles"], app["history"]
+    lock = app.get("pf_lock")
+    if lock:
+        await lock.acquire()
+    try:
+        n = await asyncio.to_thread(pf.scan)
+        lacking = [i for i in hist.queue.items() if i.get("file") and i.get("status") != "done"
+                   and (not i.get("thumb") or not i.get("thumb_top"))]
+        for path in pf.wanted([i["file"] for i in lacking])[:5]:
+            try:
+                pic, top = await asyncio.to_thread(pf.previews, path)
+            except Exception as err:  # noqa: BLE001 (a broken or half-copied file: try again in 30 min)
+                pf.failed[path] = time.time()
+                log.info("Print files: no preview for %s (%s)", path, str(err)[:100])
+                continue
+            name = await hist._save_thumb(pic) if pic else None
+            topname = (await hist._save_thumb(top) or "") if top else ""
+            await asyncio.to_thread(pf.set_thumb, path, name, topname)
+        for path in {i["file"] for i in lacking if pf.thumb(i["file"]) or pf.top(i["file"])}:
+            await asyncio.to_thread(hist.queue.set_thumb, path, pf.thumb(path), pf.top(path))
+        attached = await asyncio.to_thread(hist.queue.attach_files, lambda t: (pf.match(t) or {}).get("path"))
+        if attached:
+            log.info("Print files: %d queued re-print(s) got their .3mf", attached)
+        return n
+    finally:
+        if lock:
+            lock.release()
+
+
+async def print_files_loop(app):
+    first = True
+    while True:
+        try:
+            n = await refresh_print_files(app)
+            if first:
+                log.info("Print files: %d .3mf on HA's share (%s, printer_files)", n, PRINT_FOLDER)
+                first = False
+            await expire_stale_prints(app["history"])      # also when no bridge polls any more
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("Reading the print files failed")
+        await asyncio.sleep(120)
 
 
 async def bridge_frame(request: web.Request) -> web.Response:
@@ -1423,12 +1558,20 @@ async def bridge_plate(request: web.Request) -> web.Response:
 
 
 async def bridge_events(request: web.Request) -> web.Response:
-    _bridge_seen(request)
+    """Events after a seq, only those this bridge should relay: an item's
+    session runs on the computer that queued it (session_host); items without
+    one go to the bridge that watches the plate, so a message is sent once."""
+    host = _bridge_seen(request)
     try:
         after = int(request.query.get("after", "0"))
     except ValueError:
         after = 0
-    return web.json_response(request.app["history"].events.after(after))
+    hist = request.app["history"]
+    data = hist.events.after(after)
+    owner = {i["id"]: i.get("session_host") for i in hist.queue.items()}
+    watcher = plate_watcher()
+    data["events"] = [e for e in data["events"] if (owner.get(e.get("item")) or watcher) == host]
+    return web.json_response(data)
 
 
 async def plate(request: web.Request) -> web.Response:
@@ -1769,9 +1912,10 @@ async def on_startup(app: web.Application):
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             pass
     app["files"] = SharedFiles()
-    app["pcfiles"] = PcFiles(stores.DB)
+    app["printfiles"] = PrintFiles(stores.DB, "/share", (PRINT_FOLDER, "printer_files"))
+    await asyncio.to_thread(stores.DB.kv_delete, "pc_files", "pc_thumbs")   # 2.10: the PC lists are gone
     app["history"] = History(app["http"], HA_API, HA_TOKEN, OPTIONS, PREFIX)
-    app["history"].pcfiles = app["pcfiles"]      # queue estimates from sliced .3mf files
+    app["history"].printfiles = app["printfiles"]      # queue estimates from sliced .3mf files
     # Up next "realistic" estimate (2.5): when the running print ends, plate clear, auto-start on
     app["history"].eta_entities = {"end": END_TIME_ENTITY, "plate": PLATE_ENTITY, "autostart": AUTOSTART_ENTITY}
     app["history"].start()
@@ -1787,11 +1931,14 @@ async def on_startup(app: web.Application):
     app["plate"].start()
     app["bridge_token"] = bridge_token()
     app["autostart_task"] = asyncio.create_task(autostart_loop(app))
+    app["pf_lock"] = asyncio.Lock()
+    app["print_files_task"] = asyncio.create_task(print_files_loop(app))
 
 
 async def on_cleanup(app: web.Application):
     app["go2rtc_task"].cancel()
     app["autostart_task"].cancel()
+    app["print_files_task"].cancel()
     await app["history"].stop()
     await app["swaps"].stop()
     await app["plate"].stop()
@@ -1873,8 +2020,6 @@ def main():
     app.router.add_get("/api/bridge/events", bridge_events)
     app.router.add_get("/api/bridge/frame", bridge_frame)
     app.router.add_post("/api/bridge/plate", bridge_plate)
-    app.router.add_post("/api/bridge/files", bridge_files)
-    app.router.add_post("/api/bridge/thumb", bridge_thumb)
     app.router.add_get("/api/thumb/{name}", thumb)
     app.router.add_get("/api/files", files_list)
     app.router.add_get("/api/file/{path:.+}", file_download)

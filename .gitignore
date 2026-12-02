@@ -4,6 +4,7 @@ __pycache__/
 backups/
 bridge/.venv/
 bridge/frames/
+bridge/jobs/
 bridge/bridge.log*
 bridge/state.json
 bridge/bridge.lock

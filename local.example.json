@@ -1,15 +1,11 @@
 {
   "_readme": "Copy to local.json (git-ignored) and fill in this PC's values. Read by tools/pshare/pshare.py, tools/mirror_print_files.ps1, bridge/bridge.py, bridge/install.ps1, bridge/install_mac.sh and tests/run_tests.ps1.",
-  "_mac": "On a Mac use Mac paths: \"python\": \"/opt/homebrew/bin/python3\", \"file_roots\": [\"/Users/me/3D/print_jobs\"], \"notify_cwd\": \"/Users/me/3D\". The token is read from /Volumes/config (HA's config share mounted in Finder).",
+  "_mac": "On a Mac use Mac paths: \"python\": \"/opt/homebrew/bin/python3\", \"notify_cwd\": \"/Users/me/3D\". The token is read from /Volumes/config and print files from /Volumes/share (HA's config and share shares mounted in Finder).",
   "_optional": "\"token_file\": where bridge_token.txt is (default: on HA's config share); \"shares\": {\"config\": \"/Volumes/config\", \"share\": \"/Volumes/share\"} when the shares are mounted elsewhere.",
   "ha_host": "192.168.1.20",
   "public_url": "https://printer.example.com/",
   "printer_name": "My P2S",
   "python": "C:\\Path\\To\\python.exe",
-  "file_roots": [
-    "D:\\3D\\print_jobs",
-    "D:\\3D\\models"
-  ],
   "share_source": "D:\\3D\\models",
   "notify_cwd": "D:\\3D"
 }

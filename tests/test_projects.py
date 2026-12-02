@@ -144,7 +144,7 @@ pathlib.Path.read_text = _orig
 import auth as A  # noqa: E402
 from aiohttp import web  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
-from pcfiles import PcFiles  # noqa: E402
+from printfiles import PrintFiles  # noqa: E402
 
 
 class Hist:
@@ -177,7 +177,7 @@ async def http_tests():
     app["auth"] = au = A.Auth(DB, "alex", "pw-123456789", "Alex")
     app["bridge_token"] = "T" * 64
     app["history"] = Hist()
-    app["pcfiles"] = PcFiles(DB)
+    app["printfiles"] = PrintFiles(DB, SCRATCH / "share")
     app.router.add_post("/login", server.login_submit)
     app.router.add_get("/api/projects", server.projects_get)
     app.router.add_post("/api/project", server.project_op)
