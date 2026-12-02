@@ -258,6 +258,8 @@ async def http_tests():
           and "session_host" not in row, "viewers: file state and details, no path or computer")
     check(view["bridge"]["online"] is False and view["bridge"]["problem"] == "no print bridge is online", "no bridge yet")
 
+    await c.get("/api/bridge/status", headers=TOK)          # no host name (an old bridge's camera frame, a script)
+    check("?" not in server.BRIDGES and "" not in server.BRIDGES, "a request without a host name lists no bridge")
     hist.queue.request_print(cube["id"], "test")
     r = await (await c.get("/api/bridge/next", headers=B("OLD-PC", "1.5", None))).json()
     check(r["job"] is None and r["usable"] is False and r["legacy_files"] == [], "a 1.5 bridge gets no print")
@@ -266,6 +268,11 @@ async def http_tests():
           f"the page says why -> {view['bridge']['problem']}")
     r = await (await c.get("/api/bridge/next", headers=B("MAC-1", share="missing"))).json()
     check(r["job"] is None and r["usable"] is False, "a bridge that can't reach the share gets no print")
+    r = await (await c.get("/api/bridge/next", headers={**B("MAC-1"), "X-Bridge-Unable": "the Mac's screen is locked"})).json()
+    view = await (await c.get("/api/queue", headers=TOK)).json()
+    mac = next(x for x in view["bridge"]["bridges"] if x["host"] == "MAC-1")
+    check(r["job"] is None and r["usable"] is False and "screen is locked" in (mac["why"] or ""),
+          "a locked Mac claims nothing, and the page says why")
     r = await (await c.get("/api/bridge/next", headers=B("MAC-1"))).json()
     check(r["job"] and r["job"]["file"] == "print_jobs/cube.3mf" and r["job"]["print"]["host"] == "MAC-1",
           "a usable bridge claims it, with the share path")

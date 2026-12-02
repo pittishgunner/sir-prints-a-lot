@@ -84,7 +84,9 @@ def parse_send_dialog(names: list[str], send_enabled: bool) -> dict:
         # The printer's name follows its label. On a Mac Studio doesn't expose it, so the
         # next text is something else (another label, the plate type): then it is unknown.
         nxt = names[i + 1] if i + 1 < len(names) else None
-        if nxt and nxt not in LABELS and not PLATE_RE.search(nxt) and not TIME_RE.match(nxt) and not GRAMS_RE.match(nxt):
+        # A cut-off text ("Textured PEI ...", the plate type on a Mac) is never the printer either.
+        if (nxt and nxt not in LABELS and not PLATE_RE.search(nxt) and not TIME_RE.match(nxt)
+                and not GRAMS_RE.match(nxt) and not nxt.rstrip().endswith(("...", "…"))):
             printer = nxt
     return {"project": names[0] if names else None, "time": time_, "grams": grams, "printer": printer,
             "warnings": warnings, "send_enabled": bool(send_enabled)}

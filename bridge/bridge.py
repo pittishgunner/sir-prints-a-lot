@@ -74,7 +74,7 @@ if IS_WIN and os.path.isdir(VENV_SITE):  # autostart uses the base pythonw (no c
     import site
     site.addsitedir(VENV_SITE)
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 CONFIG_FILE = os.path.join(HERE, "config.json")
 STATE_FILE = os.path.join(HERE, "state.json")
 LOG_FILE = os.path.join(HERE, "bridge.log")
@@ -199,6 +199,23 @@ class Bridge:
         self.host = platform.node()
 
     # -------------------------------------------------------- persistence / ui
+    def unable(self) -> str:
+        """Why this computer can't run Studio for a print right now ("" = it can). A locked
+        Mac ignores the keys the driver sends Studio (tested 2026-12-02), so it must not
+        claim a print another computer could send."""
+        if not IS_MAC:
+            return ""
+        try:
+            import Quartz
+            session = Quartz.CGSessionCopyCurrentDictionary()
+        except Exception:  # noqa: BLE001 (no pyobjc: the driver says so when it runs)
+            return ""
+        if session is None:
+            return "nobody is logged in on this Mac"
+        if session.get("CGSSessionScreenIsLocked"):
+            return "the Mac's screen is locked"
+        return ""
+
     def share_ok(self) -> bool:
         root = self.cfg.get("share_root") or ""
         return bool(root) and os.path.isdir(root)
@@ -241,17 +258,17 @@ class Bridge:
                 self.token = f.read().strip()
         return self.token
 
+    def _headers(self, fresh=False) -> dict:
+        """Who is asking: every request to the app carries them (the app knows each bridge by its host)."""
+        return {"X-Bridge-Token": self._token(fresh=fresh), "X-Bridge-Host": platform.node(), "X-Bridge-Version": VERSION,
+                "X-Bridge-Studio": self.studio_version, "X-Bridge-Share": "ok" if self.share_ok() else "missing",
+                "X-Bridge-Unable": self.unable()}
+
     def api(self, method, path, body=None, timeout=20):
         for attempt in (0, 1):
             data = json.dumps(body).encode() if body is not None else None
-            req = urllib.request.Request(self.cfg["server"].rstrip("/") + path, data=data, method=method, headers={
-                "X-Bridge-Token": self._token(fresh=attempt == 1),
-                "X-Bridge-Host": platform.node(),
-                "X-Bridge-Version": VERSION,
-                "X-Bridge-Studio": self.studio_version,
-                "X-Bridge-Share": "ok" if self.share_ok() else "missing",
-                "Content-Type": "application/json",
-            })
+            req = urllib.request.Request(self.cfg["server"].rstrip("/") + path, data=data, method=method,
+                                         headers={**self._headers(fresh=attempt == 1), "Content-Type": "application/json"})
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     return json.loads(resp.read() or b"null")
@@ -480,7 +497,7 @@ class Bridge:
     # -------------------------------------------------------- plate watch
     def frame(self, path):
         req = urllib.request.Request(self.cfg["server"].rstrip("/") + "/api/bridge/frame",
-                                     headers={"X-Bridge-Token": self._token()})
+                                     headers=self._headers())
         with urllib.request.urlopen(req, timeout=30) as resp, open(path, "wb") as f:
             f.write(resp.read())
 
@@ -600,6 +617,8 @@ class Bridge:
                 st = res.get("status") or {}
                 if not self.share_ok():
                     self.set_status("error", f"HA's share isn't reachable at {self.cfg['share_root'] or '(unknown)'}: no prints")
+                elif self.unable():
+                    self.set_status("paused", f"No prints while {self.unable()}")
                 elif res.get("usable") is False:
                     self.set_status("error", "The app doesn't give this bridge prints (see the page's Print bridge line)")
                 else:

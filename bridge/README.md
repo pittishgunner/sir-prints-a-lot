@@ -185,6 +185,10 @@ icon). Differences:
   "Couldn't read which printer Studio picked" (nothing is sent). Probe:
   `.venv/bin/python studio_mac.py probe --file <a single-plate .3mf>` writes what
   Accessibility sees to `probe_<time>.txt` (it never presses Send).
+- **A locked Mac can't print**: Studio ignores the keys the driver sends while the
+  screen is locked (screenshots still work). From bridge 1.6.2 a locked Mac, or one
+  nobody is logged in to, tells the app and gets no prints (another computer's
+  bridge takes them; the page's "Print bridge" line says why).
 - **When ▶ fails** (bridge 1.5.1+), the message on the page says what Studio
   showed: its windows' texts without the menu bar, a question attached to a
   window marked `sheet:`, and whether another Bambu Studio was running. The full

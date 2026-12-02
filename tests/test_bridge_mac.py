@@ -66,6 +66,11 @@ d = studio_mac.parse_send_dialog(["spool_tabs_test_1", img, "1h21m", "27.28 g", 
 check(d["time"] == "1h21m" and d["grams"] == "27.28 g" and not any("NSImage" in w for w in d["warnings"])
       and d["printer"] is None and d["warnings"] == ["The printer is busy with another print job."],
       f"<NSImage ...> texts dropped; the plate type after Printer is not taken for the printer -> {d}")
+# The idle-printer probe (2026-12-02): the plate type's AXValue is cut off and has no "plate" in it.
+d = studio_mac.parse_send_dialog(["spool_tabs_test_1", "38m51s", "5.71 g", "Printer", "Textured PEI ...", "Filament",
+                                  "Multi-color with external", "Timelapse", "Auto Bed Leveling", "Flow Dynamics Calibra..."], False)
+check(d["printer"] is None and d["time"] == "38m51s" and d["grams"] == "5.71 g" and d["warnings"] == [],
+      f"a cut-off text after Printer is not the printer -> {d}")
 real_attr = studio_mac.attr
 studio_mac.attr = lambda el, n: {"AXRole": el[0], "AXDescription": el[1]}.get(n)
 try:
@@ -315,6 +320,28 @@ with tempfile.TemporaryDirectory() as tmp:
         check(edits == [("POST", "/api/queue", {"op": "edit", "id": "q_old", "file": "print_jobs/old.3mf"})]
               and os.path.isfile(os.path.join(share, "print_jobs", "old.3mf")),
               "an older item's file on this computer is copied and the item pointed there; another computer's is left")
+        # A locked Mac says so in every request (1.6.2).
+        import types
+        fake_q = types.ModuleType("Quartz")
+        session = {"CGSSessionScreenIsLocked": True}
+        fake_q.CGSessionCopyCurrentDictionary = lambda: session
+        real_q, real_mac = sys.modules.get("Quartz"), bridge.IS_MAC
+        sys.modules["Quartz"], bridge.IS_MAC = fake_q, True
+        b._token = lambda fresh=False: "T"
+        try:
+            check(b._headers()["X-Bridge-Unable"] == "the Mac's screen is locked", "locked Mac: X-Bridge-Unable says so")
+            session.clear()
+            check(b.unable() == "", "unlocked: nothing")
+            fake_q.CGSessionCopyCurrentDictionary = lambda: None
+            check(b.unable() == "nobody is logged in on this Mac", "logged out: says so")
+            bridge.IS_MAC = False
+            check(b.unable() == "", "Windows: never")
+        finally:
+            bridge.IS_MAC = real_mac
+            if real_q is None:
+                sys.modules.pop("Quartz", None)
+            else:
+                sys.modules["Quartz"] = real_q
         b.cfg["share_root"] = os.path.join(tmp, "nope")
         check(not b.share_ok(), "share not mounted: the bridge says so (and gets no prints)")
     finally:

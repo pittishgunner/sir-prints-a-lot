@@ -982,6 +982,8 @@ def bridge_hosts(now: float | None = None) -> list[dict]:
             why = f"needs print bridge {'.'.join(map(str, BRIDGE_MIN))} or newer (runs {b.get('version') or '?'})"
         elif not b.get("share"):
             why = "can't reach HA's share"
+        elif b.get("unable"):
+            why = f"can't print right now: {b['unable']}"
         out.append({"host": host, "online": online, "usable": online and not why, "why": why,
                     "version": b.get("version"), "studio": b.get("studio"), "seen": round(b.get("seen", 0))})
     return out
@@ -1378,8 +1380,11 @@ async def autostart_op(request: web.Request) -> web.Response:
 # ---------------------------------------------------------------- print bridge API
 
 def _bridge_seen(request: web.Request) -> str:
-    """Heartbeat of one bridge, known by its computer's host name; returns the host."""
-    host = str(request.headers.get("X-Bridge-Host") or "").strip()[:80] or "?"
+    """Heartbeat of one bridge, known by its computer's host name; returns the host.
+    A request without one (an older bridge's camera frame, a script) counts for nobody."""
+    host = str(request.headers.get("X-Bridge-Host") or "").strip()[:80]
+    if not host:
+        return "?"
     b = BRIDGES.setdefault(host, {})
     b["seen"] = time.time()
     for k in ("version", "studio"):
@@ -1388,6 +1393,8 @@ def _bridge_seen(request: web.Request) -> str:
             b[k] = v[:80]
     # 1.6+: "ok" when its mount of HA's share is there (bridges before 1.6 don't say: no jobs for them).
     b["share"] = request.headers.get("X-Bridge-Share") == "ok"
+    # 1.6.2+: why this computer can't run Studio now ("the Mac's screen is locked"), "" = it can.
+    b["unable"] = str(request.headers.get("X-Bridge-Unable") or "").strip()[:120]
     return host
 
 
