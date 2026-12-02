@@ -58,6 +58,86 @@ with tempfile.TemporaryDirectory() as tmp:
     found = sorted(os.path.basename(p) for p in studio_mac.backup_dirs(tmp, 4242))
     check(found == ["09_00_00#4242#7", "10_00_00#4242#1"], f"backup folders of pid 4242 only -> {found}")
 
+# ---------------------------------------------------------------- the Mac's Studio (findings 2026-12-02)
+print("== studio_mac: images, shortcuts, a dialog that fills in late")
+img = "<NSImage 0x6000 Size={20, 20} RepProvider=<NSImageArrayRepProvider ...>>"
+d = studio_mac.parse_send_dialog(["spool_tabs_test_1", img, "1h21m", "27.28 g", "Printer", img, "Textured PEI Plate",
+                                  "The printer is busy with another print job.", "Filament", "Timelapse"], False)
+check(d["time"] == "1h21m" and d["grams"] == "27.28 g" and not any("NSImage" in w for w in d["warnings"])
+      and d["printer"] is None and d["warnings"] == ["The printer is busy with another print job."],
+      f"<NSImage ...> texts dropped; the plate type after Printer is not taken for the printer -> {d}")
+real_attr = studio_mac.attr
+studio_mac.attr = lambda el, n: {"AXRole": el[0], "AXDescription": el[1]}.get(n)
+try:
+    check(studio_mac.name_of(("AXImage", img)) == "" and studio_mac.name_of(("AXStaticText", "1h21m")) == "1h21m",
+          "name_of: an image has no text")
+finally:
+    studio_mac.attr = real_attr
+
+# do_prepare against a fake Studio whose toolbar Accessibility can't see.
+fake_dlg = object()
+state = {"asks": 0, "reads": 0}
+keys = []
+saved = {k: getattr(studio_mac, k) for k in ("need_trust", "launch", "main_window", "dialog_texts", "find_control",
+                                            "send_dialog", "post_shortcut", "texts", "find", "out", "FIRST_ASK_S",
+                                            "ASK_EVERY_S", "DIALOG_FILL_S", "wait_for")}
+outs = []
+
+
+def fake_post(pid, keycode, shift=False):
+    keys.append((keycode, shift))
+    if keycode == studio_mac.KEY_G:
+        state["asks"] += 1
+
+
+def fake_texts(el, depth=16):
+    if el is fake_dlg:
+        state["reads"] += 1
+        return [] if state["reads"] < 2 else ["cube", img, "1h21m", "27.28 g", "Printer", "Filament"]
+    return []
+
+
+def fast_wait(probe, seconds, step_s=1.0):
+    for _ in range(50):
+        v = probe()
+        if v:
+            return v
+    return None
+
+
+studio_mac.need_trust = lambda: None
+studio_mac.launch = lambda exe, path: 4242
+studio_mac.main_window = lambda pid, stem=None: "MAIN"
+studio_mac.dialog_texts = lambda pid, main: []
+studio_mac.find_control = lambda pid, main, name: None
+studio_mac.send_dialog = lambda pid, main: fake_dlg if state["asks"] >= 3 else None    # sliced after a while
+studio_mac.post_shortcut = fake_post
+studio_mac.texts = fake_texts
+studio_mac.find = lambda root, name, depth=20: None
+studio_mac.out = outs.append
+studio_mac.FIRST_ASK_S = studio_mac.ASK_EVERY_S = 0
+studio_mac.wait_for = fast_wait
+real_sleep = studio_mac.time.sleep
+studio_mac.time.sleep = lambda s: None
+with tempfile.TemporaryDirectory() as tmp:
+    f3 = os.path.join(tmp, "cube.3mf")
+    open(f3, "wb").close()
+    try:
+        studio_mac.do_prepare(type("A", (), {"file": f3, "studio_exe": "x", "timeout_slice": 900})())
+    finally:
+        studio_mac.time.sleep = real_sleep
+        for k, v in saved.items():
+            setattr(studio_mac, k, v)
+res = outs[-1] if outs else {}
+check(keys[0] == (studio_mac.KEY_R, False) and keys.count((studio_mac.KEY_R, False)) == 1,
+      "Cmd+R once to slice (no Accessibility button)")
+check(state["asks"] == 3 and all(k == (studio_mac.KEY_G, True) for k in keys[1:]),
+      f"Cmd+Shift+G asked until the dialog opened -> {state['asks']}")
+check(res.get("ok") and res["details"]["time"] == "1h21m" and state["reads"] >= 2,
+      f"waits for the dialog's texts (empty at first) -> {res.get('details')}")
+check(res.get("details", {}).get("send_enabled") is False and not res["details"].get("printer"),
+      "no readable Send / printer: the bridge will refuse (nothing sent)")
+
 # ---------------------------------------------------------------- failure reports (1.5.1)
 print("== studio_mac: what a failure reports")
 S = studio_mac.summarize
@@ -219,6 +299,12 @@ with tempfile.TemporaryDirectory() as tmp:
               and studio[0][2], f"Studio opens a local copy in jobs/<id> -> {studio[:1]}")
         check(not os.path.exists(os.path.join(tmp, "jobs", "q1")), "the copy is removed afterwards")
         check(("report", "failed", "no Studio here") in calls, "the driver's failure is reported")
+        calls.clear()
+        b.studio = lambda action, timeout, **kw: {"ok": True, "pid": None, "details": {"time": "1h21m", "grams": "27 g",
+                                                                                      "printer": None, "send_enabled": False}}
+        b.run_job({"id": "q3", "title": "cube", "file": "print_jobs/cube.3mf"})
+        check(calls and calls[-1][1] == "refused" and "Couldn't read which printer" in calls[-1][2],
+              f"Mac: printer name unreadable -> refused, says why -> {calls[-1:]}")
         calls.clear()
         b.run_job({"id": "q2", "title": "gone", "file": "print_jobs/gone.3mf"})
         check(calls and calls[-1][1] == "refused" and "gone.3mf" in calls[-1][2] and share not in calls[-1][2],

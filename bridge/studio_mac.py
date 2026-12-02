@@ -47,6 +47,7 @@ LABELS = {"Printer", "Filament", "Timelapse", "Auto Bed Leveling", "Send", "Mult
 WARN_RE = re.compile(r"incompatib|insufficient|mismatch|not match|please|error|fail|warning|unsupported", re.I)
 TIME_RE = re.compile(r"^(\d+d)?\s*(\d+h)?\s*\d+m(\d+s)?$|^\d+h$")
 GRAMS_RE = re.compile(r"^[\d.,]+\s*g$")
+PLATE_RE = re.compile(r"\bplate\b", re.I)       # "Textured PEI Plate", "Cool Plate", ...
 
 _pid = None   # our Studio's process id, reported with every failure
 
@@ -72,15 +73,19 @@ def fail(msg, **extra):
 def parse_send_dialog(names: list[str], send_enabled: bool) -> dict:
     """The "Send print job" dialog's texts, in tree order -> details.
     Same rules as studio_job.ps1's Read-SendDialog."""
-    names = [re.sub(r"\s+", " ", n).strip() for n in names if n and n.strip() and n not in ("panel", "control")]
+    names = [re.sub(r"\s+", " ", n).strip() for n in names
+             if n and n.strip() and n not in ("panel", "control") and not n.lstrip().startswith("<NS")]
     time_ = next((n for n in names if TIME_RE.match(n)), None)
     grams = next((n for n in names if GRAMS_RE.match(n)), None)
     warnings = [n for n in names if (len(n) > 38 or WARN_RE.search(n)) and n not in LABELS]
     printer = None
     if "Printer" in names:
         i = names.index("Printer")
-        if i + 1 < len(names):
-            printer = names[i + 1]
+        # The printer's name follows its label. On a Mac Studio doesn't expose it, so the
+        # next text is something else (another label, the plate type): then it is unknown.
+        nxt = names[i + 1] if i + 1 < len(names) else None
+        if nxt and nxt not in LABELS and not PLATE_RE.search(nxt) and not TIME_RE.match(nxt) and not GRAMS_RE.match(nxt):
+            printer = nxt
     return {"project": names[0] if names else None, "time": time_, "grams": grams, "printer": printer,
             "warnings": warnings, "send_enabled": bool(send_enabled)}
 
@@ -173,6 +178,10 @@ def actions(el) -> list[str]:
 
 
 def name_of(el) -> str:
+    """An element's text. Images have none: on a Mac their AXDescription is an
+    "<NSImage ...>" dump, which would read as a warning in the send dialog."""
+    if attr(el, "AXRole") == "AXImage":
+        return ""
     for a in ("AXTitle", "AXDescription", "AXValue", "AXLabel"):
         v = attr(el, a)
         if isinstance(v, str) and v.strip():
@@ -291,6 +300,23 @@ def press(el, pid):
     for kind in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
         Quartz.CGEventPostToPid(pid, Quartz.CGEventCreateMouseEvent(None, kind, (x, y), Quartz.kCGMouseButtonLeft))
         time.sleep(0.08)
+
+
+KEY_R, KEY_G = 15, 5          # macOS virtual key codes (ANSI R, G)
+FIRST_ASK_S, ASK_EVERY_S = 5, 10   # Cmd+Shift+G: first after slicing starts, then every 10 s
+DIALOG_FILL_S = 20
+
+
+def post_shortcut(pid, keycode, shift=False):
+    """Cmd(+Shift)+key, posted to our Studio process only (no other app gets it,
+    the user's typing isn't touched, Studio needn't be in front)."""
+    import Quartz
+    flags = Quartz.kCGEventFlagMaskCommand | (Quartz.kCGEventFlagMaskShift if shift else 0)
+    for down in (True, False):
+        ev = Quartz.CGEventCreateKeyboardEvent(None, keycode, down)
+        Quartz.CGEventSetFlags(ev, flags)
+        Quartz.CGEventPostToPid(pid, ev)
+        time.sleep(0.05)
 
 
 def wait_for(probe, seconds, step_s=1.0):
@@ -449,33 +475,47 @@ def do_prepare(a):
         stuck("Bambu Studio asked something while opening.")
 
     step("slicing")
-    slice_btn = wait_for(lambda: (lambda e: e if e is not None and enabled(e) else None)(find_control(_pid, main, "Slice plate")), 60)
-    if slice_btn is None:
-        stuck('The "Slice plate" button was not found or not enabled.')
-    press(slice_btn, _pid)
+    # Studio's toolbar (Slice plate, Print plate) and 3D view are not visible to
+    # Accessibility on a Mac (Studio 02.09, tested 2026-12-02), nor in its menu bar.
+    # Its own keyboard shortcuts work, sent to our Studio process only (it needn't
+    # be in front): Cmd+R = Slice plate, Cmd+Shift+G = Print plate (opens the send
+    # dialog, never sends; does nothing until the plate is sliced). A button that
+    # Accessibility does show is pressed instead.
+    def trigger(name, keycode, shift):
+        btn = find_control(_pid, main, name)
+        if btn is not None and enabled(btn):
+            press(btn, _pid)
+        else:
+            post_shortcut(_pid, keycode, shift)
+    trigger("Slice plate", KEY_R, False)
 
-    def sliced():
-        pp = find_control(_pid, main, "Print plate")
-        if pp is not None and enabled(pp):
-            return pp
+    # No signal says "sliced": ask for the send dialog now and then until it opens.
+    asked = {"next": time.time() + FIRST_ASK_S}
+
+    def opened():
+        dlg = send_dialog(_pid, main)
+        if dlg is not None:
+            return dlg
         d = dialog_texts(_pid, main)
-        return {"dialog": d} if d else None
-    plate = wait_for(sliced, a.timeout_slice, 1.5)
-    if plate is None:
-        stuck(f"Slicing did not finish within {a.timeout_slice // 60} min.")
-    if isinstance(plate, dict):
+        if d:
+            return {"dialog": d}
+        if time.time() >= asked["next"]:
+            trigger("Print plate", KEY_G, True)
+            asked["next"] = time.time() + ASK_EVERY_S
+        return None
+    dlg = wait_for(opened, a.timeout_slice, 1.5)
+    if dlg is None:
+        stuck(f"Slicing did not finish, or the send dialog did not open, within {a.timeout_slice // 60} min.")
+    if isinstance(dlg, dict):
         stuck("Bambu Studio reported something while slicing.")
 
     step("ready")
-    time.sleep(2)
-    press(plate, _pid)
-    dlg = wait_for(lambda: send_dialog(_pid, main), 90)
-    if dlg is None:
-        stuck("The send dialog did not open.")
-    time.sleep(4)   # printer list and filament mapping fill in
+    # The dialog fills in after it opens (printer list, filament mapping) and can
+    # read empty at first: wait until its print time shows.
+    names = wait_for(lambda: (lambda t: t if any(TIME_RE.match(n) for n in t) else None)(texts(dlg, 16)),
+                     DIALOG_FILL_S, 2) or texts(dlg, 16)
     send = find(dlg, "Send", 16)
-    out({"ok": True, "pid": _pid,
-         "details": parse_send_dialog(texts(dlg, 16), send is not None and enabled(send))})
+    out({"ok": True, "pid": _pid, "details": parse_send_dialog(names, send is not None and enabled(send))})
 
 
 def do_send(a):

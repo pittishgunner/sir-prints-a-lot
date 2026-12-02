@@ -74,7 +74,7 @@ if IS_WIN and os.path.isdir(VENV_SITE):  # autostart uses the base pythonw (no c
     import site
     site.addsitedir(VENV_SITE)
 
-VERSION = "1.6"
+VERSION = "1.6.1"
 CONFIG_FILE = os.path.join(HERE, "config.json")
 STATE_FILE = os.path.join(HERE, "state.json")
 LOG_FILE = os.path.join(HERE, "bridge.log")
@@ -351,6 +351,10 @@ class Bridge:
             details = {"time": d.get("time"), "grams": d.get("grams"), "printer": d.get("printer"),
                        "warnings": d.get("warnings") or [], "send_enabled": d.get("send_enabled")}
             summary = " · ".join(x for x in (d.get("time"), d.get("grams")) if x)
+            if not d.get("printer"):
+                # A Mac's Studio 02.09 doesn't show the printer name (or Send) to Accessibility.
+                return self.report(item, "refused", f"Couldn't read which printer Studio picked on {self.host}, "
+                                                    f"so it wasn't sent ({summary or 'sliced'}).", details)
             if (d.get("printer") or "") != self.cfg["printer_name"]:
                 return self.report(item, "refused", f"Studio picked printer '{d.get('printer')}', not '{self.cfg['printer_name']}'.", details)
             if not d.get("send_enabled"):

@@ -153,7 +153,9 @@ plate watch, Claude notifications, Dry run / Pause / Quit (menu-bar icon, no Doc
 icon). Differences:
 
 - **Install**: `local.json` with Mac paths (see `../local.example.json`), then
-  `bash bridge/install_mac.sh`. Needs Python 3.10+ (python.org or Homebrew).
+  `bash bridge/install_mac.sh`. Needs Python 3.10+ **from python.org**: Homebrew's
+  Python is blocked by macOS's Local Network permission ("No route to host" while
+  curl works, even with its switch on); python.org's (Developer ID signed) works.
   Autostart is the LaunchAgent `~/Library/LaunchAgents/com.sirprintsalot.bridge.plist`:
   at login, restarted after a crash, not after Quit. Restart it with
   `launchctl kickstart -k gui/$(id -u)/com.sirprintsalot.bridge`; its own output
@@ -168,16 +170,21 @@ icon). Differences:
   control can't be pressed that way, a click is sent to that Studio process
   only, the mouse doesn't move). It also finds Slice plate / Print plate in
   Studio's menu bar if the buttons have no Accessibility name.
-- **Not tested on a real Mac yet** (2026-11-28). Before switching Dry run off, run
-  `.venv/bin/python studio_mac.py probe --file <a single-plate .3mf>`: it opens
-  its own Studio window and writes what Accessibility sees to `probe_<time>.txt`.
-  Then `probe --pid <that pid> --click "Slice plate"`, and after slicing
-  `--click "Print plate"`, then probe again to see the Send dialog (probe never
-  presses Send). If the names differ from the Windows ones (`Slice plate`,
-  `Print plate`, `Send print job`, `Send`, `Printer`), adjust `studio_mac.py`.
-  If Studio's own buttons don't show up at all, the driver needs another way
-  (e.g. recognising the text on screen); ▶ then fails with a clear message and
-  prints nothing.
+- **Accessibility**: allow the exact interpreter `install_mac.sh` prints
+  (`.../Versions/3.13/bin/python3.13`); adding `Python.app` alone is not enough.
+  Run from a terminal or a Claude session, `studio_mac.py` uses *that* app's
+  Accessibility permission instead, so test what the bridge sees as a launchd job.
+- **What Studio shows a Mac** (Studio 02.09, macOS 27, tested 2026-12-02): the
+  project window (title = file name) and the left sidebar are visible to
+  Accessibility; the top toolbar (Slice plate, Print plate) and 3D view are not,
+  nor in the menu bar. So the driver sends Studio's own shortcuts to its Studio
+  process only: **Cmd+R** slices, **Cmd+Shift+G** opens the "Send print job" dialog
+  (it never sends; asked every 10 s until the plate is sliced). The dialog's time,
+  grams, plate and status texts are readable, but **the printer name and the Send
+  button are not**: until that is solved, a Mac bridge refuses every print with
+  "Couldn't read which printer Studio picked" (nothing is sent). Probe:
+  `.venv/bin/python studio_mac.py probe --file <a single-plate .3mf>` writes what
+  Accessibility sees to `probe_<time>.txt` (it never presses Send).
 - **When ▶ fails** (bridge 1.5.1+), the message on the page says what Studio
   showed: its windows' texts without the menu bar, a question attached to a
   window marked `sheet:`, and whether another Bambu Studio was running. The full
