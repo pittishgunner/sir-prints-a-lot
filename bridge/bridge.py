@@ -66,7 +66,7 @@ if IS_WIN and os.path.isdir(VENV_SITE):  # autostart uses the base pythonw (no c
     import site
     site.addsitedir(VENV_SITE)
 
-VERSION = "1.5"
+VERSION = "1.5.1"
 CONFIG_FILE = os.path.join(HERE, "config.json")
 STATE_FILE = os.path.join(HERE, "state.json")
 LOG_FILE = os.path.join(HERE, "bridge.log")
@@ -310,6 +310,10 @@ class Bridge:
         title = item.get("title") or "?"
         self.job_title = title
         self.set_status("working", f"Printing request: {title}")
+        version = self._studio_version()    # Studio may have updated itself since the bridge started
+        if version != self.studio_version:
+            log.info("Bambu Studio is now %s (was %s)", version, self.studio_version)
+            self.studio_version = version
         pid = None
         keep_open = False
         try:

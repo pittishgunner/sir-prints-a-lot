@@ -104,6 +104,39 @@ def backup_dirs(temp_root: str, pid: int) -> list[str]:
     return [d for d in glob.glob(os.path.join(temp_root, "bamboo_model", "*", f"*#{pid}#*")) if os.path.isdir(d)]
 
 
+MENU_ROLES = {"AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"}
+
+
+def summarize(items, limit=25, max_chars=500) -> str:
+    """(role, name) pairs in tree order -> one line for a failure message:
+    without the menu bar (macOS lists it inside Studio's window), sheets (they
+    get their own line, see describe()), wx's generic names and repeats."""
+    parts, seen = [], set()
+    for role, name in items:
+        if role in MENU_ROLES or role == "AXSheet":
+            continue
+        name = re.sub(r"\s+", " ", name or "").strip()
+        if not name or name in ("panel", "control") or name in seen:
+            continue
+        seen.add(name)
+        parts.append(name)
+        if len(parts) >= limit:
+            break
+    text = " | ".join(parts)
+    return text if len(text) <= max_chars else text[:max_chars - 1] + "…"
+
+
+def studio_pids(ps_out: str, own: set) -> list[int]:
+    """`ps -axo pid=,comm=` -> the Bambu Studio processes other than `own`."""
+    pids = []
+    for line in ps_out.splitlines():
+        pid, _, comm = line.strip().partition(" ")
+        exe = os.path.basename(comm.strip()).lower().replace(" ", "")
+        if pid.isdigit() and int(pid) not in own and exe == "bambustudio":
+            pids.append(int(pid))
+    return pids
+
+
 # ------------------------------------------------------------------ Accessibility
 
 def _ax():
@@ -216,6 +249,34 @@ def texts(root, max_depth=16) -> list[str]:
     return [n for n in (name_of(el) for el, _ in walk(root, max_depth)) if n]
 
 
+def labelled(root, max_depth=12, limit=1500):
+    """(element, role, name) of root's descendants, breadth-first, not going
+    into menus or sheets."""
+    queue, n = [(root, 0)], 0
+    while queue:
+        el, d = queue.pop(0)
+        for c in children(el):
+            n += 1
+            if n > limit:
+                return
+            role = attr(c, "AXRole") or ""
+            yield c, role, name_of(c)
+            if d + 1 < max_depth and role not in MENU_ROLES and role != "AXSheet":
+                queue.append((c, d + 1))
+
+
+def describe(w) -> str:
+    """A window's texts for a failure message. A sheet on it (a question
+    attached to the window, not a window of its own) comes first: "sheet: ..."."""
+    sheets, items = [], []
+    for el, role, name in labelled(w, 10):
+        if role == "AXSheet":
+            sheets.append(el)
+        items.append((role, name))
+    parts = ["sheet: " + summarize([(r, n) for _, r, n in labelled(s, 8)], 15, 300) for s in sheets[:2]]
+    return " ; ".join(parts + [summarize(items, 25, 400)])
+
+
 def press(el, pid):
     """AXPress (no mouse movement); else a click event sent to our process only."""
     AS = _ax()
@@ -276,8 +337,63 @@ def dialog_texts(pid, main) -> list[str]:
         title = name_of(w)
         if title in (SEND_DIALOG, main_title):
             continue
-        found.append(f"[{title}] " + " | ".join(texts(w, 10)[:12]))
+        found.append(f"[{title}] " + describe(w))
     return found
+
+
+def windows_report(pid) -> str:
+    """Every window of that Studio: title, kind if not a plain window, texts."""
+    found = []
+    for w in windows(pid):
+        sub = attr(w, "AXSubrole") or ""
+        kind = "" if sub in ("", "AXStandardWindow") else f" ({sub.removeprefix('AX')})"
+        found.append(f"[{name_of(w)}]{kind} " + describe(w))
+    return " ; ".join(found) or "no window"
+
+
+def other_studios() -> list[int]:
+    try:
+        ps = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return studio_pids(ps, {_pid})
+
+
+def save_dump(others) -> str | None:
+    """Everything Accessibility shows of our Studio, to probe_fail_<time>.txt
+    here (the last 10 are kept)."""
+    try:
+        lines = [f"studio_mac.py failure {time.strftime('%Y-%m-%d %H:%M:%S')}, Studio pid {_pid}, "
+                 f"other Bambu Studio processes: {others or 'none'}"]
+        for w in windows(_pid):
+            lines.append(f"-- window '{name_of(w)}' {attr(w, 'AXSubrole') or ''} {frame(w)}")
+            lines += tree_lines(w)
+        dst = os.path.join(HERE, f"probe_fail_{time.strftime('%Y%m%d_%H%M%S')}.txt")
+        with open(dst, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        for old in sorted(glob.glob(os.path.join(HERE, "probe_fail_*.txt")))[:-10]:
+            os.remove(old)
+        return dst
+    except Exception:  # noqa: BLE001 (the failure itself must still be reported)
+        return None
+
+
+def stuck(msg):
+    """fail() with what our Studio shows: other Bambu Studio processes, the
+    dump file's name, then its windows' texts (sheets marked). The page keeps
+    1000 characters, so the short facts come first."""
+    bits = [msg]
+    others = other_studios()
+    if others:
+        bits.append("Another Bambu Studio is running too (pid " + ", ".join(map(str, others)) + ").")
+    dump = save_dump(others)
+    if dump:
+        bits.append(f"Details: {os.path.basename(dump)} in the bridge folder.")
+    try:
+        bits.append("Studio shows: " + windows_report(_pid))
+    except Exception as err:  # noqa: BLE001
+        bits.append(f"(could not read Studio's windows: {err})")
+    fail(" ".join(bits))
 
 
 def is_studio(pid) -> bool:
@@ -324,19 +440,18 @@ def do_prepare(a):
     stem = os.path.splitext(os.path.basename(path))[0]
     main = wait_for(lambda: main_window(_pid, stem) or (not alive(_pid) and "gone"), 180)
     if main == "gone":
-        fail("Bambu Studio closed right away. Is its 'single instance' preference on? It must be off, "
-             "so the bridge gets a window of its own.")
+        stuck("Bambu Studio closed right away. Is its 'single instance' preference on? It must be off, "
+              "so the bridge gets a window of its own.")
     if main is None:
-        fail("Bambu Studio did not open the project within 3 min. " + " ; ".join(dialog_texts(_pid, None)))
+        stuck("Bambu Studio did not open the project within 3 min.")
     time.sleep(6)   # project load finishes after the title changes
-    d = dialog_texts(_pid, main)
-    if d:
-        fail("Bambu Studio asked something while opening: " + " ; ".join(d))
+    if dialog_texts(_pid, main):
+        stuck("Bambu Studio asked something while opening.")
 
     step("slicing")
     slice_btn = wait_for(lambda: (lambda e: e if e is not None and enabled(e) else None)(find_control(_pid, main, "Slice plate")), 60)
     if slice_btn is None:
-        fail('The "Slice plate" button was not found or not enabled (run studio_mac.py probe to see what Studio shows).')
+        stuck('The "Slice plate" button was not found or not enabled.')
     press(slice_btn, _pid)
 
     def sliced():
@@ -347,16 +462,16 @@ def do_prepare(a):
         return {"dialog": d} if d else None
     plate = wait_for(sliced, a.timeout_slice, 1.5)
     if plate is None:
-        fail(f"Slicing did not finish within {a.timeout_slice // 60} min.")
+        stuck(f"Slicing did not finish within {a.timeout_slice // 60} min.")
     if isinstance(plate, dict):
-        fail("Bambu Studio reported while slicing: " + " ; ".join(plate["dialog"]))
+        stuck("Bambu Studio reported something while slicing.")
 
     step("ready")
     time.sleep(2)
     press(plate, _pid)
     dlg = wait_for(lambda: send_dialog(_pid, main), 90)
     if dlg is None:
-        fail("The send dialog did not open. " + " ; ".join(dialog_texts(_pid, main)))
+        stuck("The send dialog did not open.")
     time.sleep(4)   # printer list and filament mapping fill in
     send = find(dlg, "Send", 16)
     out({"ok": True, "pid": _pid,

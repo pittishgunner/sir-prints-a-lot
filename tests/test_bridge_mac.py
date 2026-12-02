@@ -58,6 +58,80 @@ with tempfile.TemporaryDirectory() as tmp:
     found = sorted(os.path.basename(p) for p in studio_mac.backup_dirs(tmp, 4242))
     check(found == ["09_00_00#4242#7", "10_00_00#4242#1"], f"backup folders of pid 4242 only -> {found}")
 
+# ---------------------------------------------------------------- failure reports (1.5.1)
+print("== studio_mac: what a failure reports")
+S = studio_mac.summarize
+# A stuck Studio on a Mac (2026-12-02): the menu bar came first and filled the message.
+menus = [("AXMenuBar", ""), ("AXMenuBarItem", "Apple"), ("AXMenuBarItem", "Bambu Studio"), ("AXMenuBarItem", "File"),
+         ("AXMenuBarItem", "Calibration"), ("AXMenu", ""), ("AXMenuItem", "Open Project")]
+s = S(menus + [("AXStaticText", "Bambu Studio"), ("AXGroup", "panel"), ("AXStaticText", "Bambu Studio"),
+               ("AXSheet", "Restore"), ("AXButton", "Open")])
+check(s == "Bambu Studio | Open", f"no menus, no 'panel', no repeats, no sheet (it gets its own line) -> {s}")
+check(S([("AXStaticText", f"t{i}") for i in range(40)]).count("|") == 24, "at most 25 texts")
+long = S([("AXStaticText", "x" * 300), ("AXStaticText", "y" * 300)])
+check(len(long) == 500 and long.endswith("…"), "cut at 500 characters")
+check(S(menus) == "" and S([]) == "", "only menus / nothing -> empty")
+ps = ("  101 /Applications/BambuStudio.app/Contents/MacOS/BambuStudio\n"
+      "  202 /Applications/Bambu Studio.app/Contents/MacOS/Bambu Studio\n"
+      "  303 /Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python\n"
+      "  404 /Applications/BambuStudio.app/Contents/MacOS/bambu_source_helper\n"
+      "  505 /Applications/BambuStudio.app/Contents/MacOS/BambuStudio\n"
+      "garbage\n")
+check(studio_mac.studio_pids(ps, {505}) == [101, 202], f"other Studio processes, not ours or helpers -> {studio_mac.studio_pids(ps, {505})}")
+check(studio_mac.studio_pids("", set()) == [], "ps gave nothing")
+
+# stuck() against a fake Studio (the Accessibility calls replaced): message order, length, dump file.
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+
+
+class El:
+    def __init__(self, role, name="", kids=(), sub=""):
+        self.role, self.name, self.kids, self.sub = role, name, list(kids), sub
+
+
+win = El("AXWindow", "Bambu Studio", [
+    El("AXMenuBar", "", [El("AXMenuBarItem", "Apple", [El("AXMenu", "", [El("AXMenuItem", "About")])]),
+                         El("AXMenuBarItem", "File")]),
+    El("AXGroup", "panel", [El("AXStaticText", "Bambu Studio")]),
+    El("AXSheet", "", [El("AXStaticText", "A new version is available. " + "Notes. " * 20), El("AXButton", "Later")]),
+], sub="AXStandardWindow")
+fake = {"windows": lambda pid: [win], "children": lambda el: el.kids, "name_of": lambda el: el.name,
+        "attr": lambda el, n: {"AXRole": el.role, "AXSubrole": el.sub}.get(n), "frame": lambda el: None,
+        "actions": lambda el: [], "enabled": lambda el: True}
+real = {k: getattr(studio_mac, k) for k in (*fake, "HERE")}
+real_run = studio_mac.subprocess.run
+with tempfile.TemporaryDirectory() as tmp:
+    for i in range(12):
+        Path(tmp, f"probe_fail_20260101_0000{i:02d}.txt").write_text("old")
+    try:
+        for k, v in fake.items():
+            setattr(studio_mac, k, v)
+        studio_mac.HERE = tmp
+        studio_mac._pid = 505
+        studio_mac.subprocess.run = lambda *a, **kw: type("R", (), {"stdout": ps})()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.suppress(SystemExit):
+            studio_mac.stuck("Bambu Studio did not open the project within 3 min.")
+    finally:
+        for k, v in real.items():
+            setattr(studio_mac, k, v)
+        studio_mac.subprocess.run = real_run
+        studio_mac._pid = None
+    res = json.loads(buf.getvalue().strip().splitlines()[-1])
+    msg = res["error"]
+    dumps = sorted(p.name for p in Path(tmp).glob("probe_fail_*.txt"))
+    check(res["ok"] is False and res["pid"] == 505, "a failure with our pid")
+    check(msg.startswith("Bambu Studio did not open the project within 3 min. Another Bambu Studio is running too (pid 101, 202). "
+                         "Details: probe_fail_2"), f"facts first -> {msg[:160]}")
+    check("Studio shows: [Bambu Studio] sheet: A new version is available." in msg and "| Later" in msg
+          and msg.endswith(" ; Bambu Studio") and "Apple" not in msg and "About" not in msg,
+          f"the sheet's question first, then the window, no menus -> ...{msg[-120:]}")
+    check(len(msg) < 1000, f"fits the page's 1000 characters -> {len(msg)}")
+    check(len(dumps) == 10 and "old" not in Path(tmp, dumps[-1]).read_text()
+          and "AXSheet" in Path(tmp, dumps[-1]).read_text(), f"dump written, last 10 kept -> {len(dumps)}")
+
 # ---------------------------------------------------------------- bridge paths
 print("== bridge: shares, token, driver command line, boot time")
 saved = (bridge.IS_WIN, bridge.IS_MAC, bridge.HA_HOST, dict(bridge.LOCAL), bridge.NO_WINDOW)

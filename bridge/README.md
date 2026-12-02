@@ -156,6 +156,11 @@ icon). Differences:
   If Studio's own buttons don't show up at all, the driver needs another way
   (e.g. recognising the text on screen); ▶ then fails with a clear message and
   prints nothing.
+- **When ▶ fails** (bridge 1.5.1+), the message on the page says what Studio
+  showed: its windows' texts without the menu bar, a question attached to a
+  window marked `sheet:`, and whether another Bambu Studio was running. The full
+  Accessibility tree of that moment is saved as `probe_fail_<time>.txt` in the
+  bridge folder (the last 10 are kept).
 - **The Mac must be awake** for ▶, the file list and the plate watch, like the
   PC. A MacBook that sleeps with the lid closed takes the bridge offline (the
   page shows it).
