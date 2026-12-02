@@ -65,6 +65,8 @@ send lists, and every bridge reaches the same files:
 - Notifications: an item's Claude session runs on the computer that queued it
   (pshare sends its host name); only that computer's bridge tells it. Items
   without one are told by the plate watcher.
+- The **`claude` CLI** is needed for notifications and the camera plate check. A
+  bridge without it (1.6.4) says so: another bridge with it does both, and it skips them.
 - A bridge in **Dry run** (1.6.3) leaves prints to a live bridge that is online,
   and takes them only when it is the only one, so a test setup never steals a real print.
 - Quitting one bridge is fine: another online one takes the next print.

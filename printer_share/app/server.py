@@ -985,6 +985,7 @@ def bridge_hosts(now: float | None = None) -> list[dict]:
         elif b.get("unable"):
             why = f"can't print right now: {b['unable']}"
         out.append({"host": host, "online": online, "usable": online and not why, "why": why, "dry": bool(b.get("dry")),
+                    "claude": b.get("claude", True),
                     "version": b.get("version"), "studio": b.get("studio"), "seen": round(b.get("seen", 0))})
     return out
 
@@ -1015,8 +1016,10 @@ def plate_watcher() -> str | None:
     """The one online bridge that watches the plate on the camera; it keeps the
     job while it stays online, so two computers don't both ask the camera."""
     hosts = bridge_hosts()
-    # A usable (1.6+) bridge first: it also relays the notifications nobody else is named for.
-    pick = [b["host"] for b in hosts if b["usable"]] or [b["host"] for b in hosts if b["online"]]
+    # It runs `claude` (the camera check) and relays the notifications nobody else can: a usable
+    # bridge with the CLI first, then any usable one, then any online one.
+    pick = ([b["host"] for b in hosts if b["usable"] and b["claude"]] or [b["host"] for b in hosts if b["usable"]]
+            or [b["host"] for b in hosts if b["online"]])
     if BRIDGE["watcher"] not in pick:
         BRIDGE["watcher"] = max(pick, key=lambda h: BRIDGES[h]["seen"]) if pick else None
     return BRIDGE["watcher"]
@@ -1028,7 +1031,7 @@ def bridge_info() -> dict:
     auto = BRIDGE.get("plate_auto") or {}
     return {"online": bool(usable), "host": ", ".join(b["host"] for b in usable) or None,
             "problem": None if usable else no_bridge_reason(),
-            "bridges": [{k: b[k] for k in ("host", "online", "usable", "why", "dry", "version", "studio")} for b in hosts],
+            "bridges": [{k: b[k] for k in ("host", "online", "usable", "why", "dry", "claude", "version", "studio")} for b in hosts],
             "version": usable[0]["version"] if usable else None, "studio": usable[0]["studio"] if usable else None,
             "plate_auto_at": round(auto["at"]) if auto.get("at") else None, "plate_auto_reason": auto.get("reason")}
 
@@ -1407,6 +1410,8 @@ def _bridge_seen(request: web.Request) -> str:
     b["unable"] = str(request.headers.get("X-Bridge-Unable") or "").strip()[:120]
     # 1.6.3+: Dry run on (checks everything, never presses Send). Older bridges don't say: taken as live.
     b["dry"] = request.headers.get("X-Bridge-Dry") == "1"
+    # 1.6.4+: the `claude` CLI is there (notifications, camera plate check). Older bridges don't say: taken as yes.
+    b["claude"] = request.headers.get("X-Bridge-Claude", "1") != "0"
     return host
 
 
@@ -1587,9 +1592,16 @@ async def bridge_events(request: web.Request) -> web.Response:
         after = 0
     hist = request.app["history"]
     data = hist.events.after(after)
-    owner = {i["id"]: i.get("session_host") for i in hist.queue.items()}
     watcher = plate_watcher()
-    data["events"] = [e for e in data["events"] if (owner.get(e.get("item")) or watcher) == host]
+
+    def relay_by(item_id):
+        # The session's computer, if its bridge runs and has the `claude` CLI; else the watcher.
+        it = next((i for i in items if i["id"] == item_id), None) or {}
+        sh = it.get("session_host")
+        b = BRIDGES.get(sh) if sh else None
+        return sh if b and b.get("claude", True) and time.time() - b.get("seen", 0) < STALE_S else watcher
+    items = hist.queue.items()
+    data["events"] = [e for e in data["events"] if relay_by(e.get("item")) == host]
     return web.json_response(data)
 
 

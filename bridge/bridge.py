@@ -74,7 +74,7 @@ if IS_WIN and os.path.isdir(VENV_SITE):  # autostart uses the base pythonw (no c
     import site
     site.addsitedir(VENV_SITE)
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 CONFIG_FILE = os.path.join(HERE, "config.json")
 STATE_FILE = os.path.join(HERE, "state.json")
 LOG_FILE = os.path.join(HERE, "bridge.log")
@@ -216,6 +216,12 @@ class Bridge:
             return "the Mac's screen is locked"
         return ""
 
+    def has_claude(self) -> bool:
+        """The `claude` CLI is here: needed to tell Claude sessions what happened and for the
+        camera plate check. Without it the app gives those jobs to another bridge (1.6.4)."""
+        exe = self.cfg.get("claude_exe") or ""
+        return bool(exe) and (os.path.isfile(exe) or bool(shutil.which(exe)))
+
     def share_ok(self) -> bool:
         root = self.cfg.get("share_root") or ""
         return bool(root) and os.path.isdir(root)
@@ -262,7 +268,8 @@ class Bridge:
         """Who is asking: every request to the app carries them (the app knows each bridge by its host)."""
         return {"X-Bridge-Token": self._token(fresh=fresh), "X-Bridge-Host": platform.node(), "X-Bridge-Version": VERSION,
                 "X-Bridge-Studio": self.studio_version, "X-Bridge-Share": "ok" if self.share_ok() else "missing",
-                "X-Bridge-Unable": self.unable(), "X-Bridge-Dry": "1" if self.dry_run else "0"}
+                "X-Bridge-Unable": self.unable(), "X-Bridge-Dry": "1" if self.dry_run else "0",
+                "X-Bridge-Claude": "1" if self.has_claude() else "0"}
 
     def api(self, method, path, body=None, timeout=20):
         for attempt in (0, 1):
@@ -469,6 +476,10 @@ class Bridge:
                 self.notify_q.put(ev)
                 self.stop.wait(5)
                 continue
+            if not self.has_claude():
+                log.info("No claude CLI here (%s): not telling '%s' about %s %s", self.cfg["claude_exe"],
+                         ev["session"], ev.get("title"), ev.get("type"))
+                continue
             text = (f"[Printer Share print bridge] Queue item '{ev.get('title')}' ({ev.get('item')}): {ev.get('type').upper()}. "
                     f"{ev.get('message') or ''} (at {ev.get('at')}). Queue and comments: tools/pshare/pshare.py queue / prints.")
             prompt = (f'Deliver one message with the SendMessage tool to the session named "{ev["session"]}" '
@@ -509,8 +520,8 @@ class Bridge:
         last_plate, auto_cleared_at = None, 0.0
         while not self.stop.is_set():
             self.stop.wait(5)
-            if self.paused or not self.cfg["plate_watch"] or self.job_title:
-                continue
+            if self.paused or not self.cfg["plate_watch"] or self.job_title or not self.has_claude():
+                continue          # the camera check asks Claude (Haiku): no CLI, no check
             try:
                 st = self.api("GET", "/api/bridge/status")
             except Exception:  # noqa: BLE001

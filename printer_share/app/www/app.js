@@ -1412,6 +1412,7 @@ function renderQueue(v) {
     bEl.title = [br.online ? 'A computer that sends prints through Bambu Studio is running.'
                            : 'Printing from this page needs a print bridge running on a computer with Bambu Studio.',
                  ...(br.bridges || []).map(b => `${b.host}: ${b.usable ? (b.dry ? 'ready, Dry run (leaves prints to a live bridge)' : 'ready') : b.online ? b.why : 'offline'}`
+                     + `${b.claude === false ? ' · no Claude CLI (no notifications, no camera check)' : ''}`
                      + `${b.version ? ` · bridge ${b.version}` : ''}${b.studio ? ` · Studio ${b.studio}` : ''}`)].join('\n');
     renderAuto(v.autostart || {});
     const flight = queued.find(it => IN_FLIGHT.includes((it.print || {}).state));

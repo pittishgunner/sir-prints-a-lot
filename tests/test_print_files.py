@@ -340,6 +340,20 @@ async def http_tests():
     aq = await (await c.get("/api/admin/queue", headers=TOK)).json()
     check(aq["print_folder"] == "print_jobs" and any(i.get("file") == "print_jobs/old.3mf" for i in aq["items"]),
           "pshare sees the print folder and full items")
+    # No claude CLI (1.6.4): never the plate watcher while a bridge with it is online; its session's events go to the watcher.
+    server.BRIDGE["watcher"] = None
+    await c.get("/api/bridge/status", headers={**B("MAC-1"), "X-Bridge-Claude": "0"})
+    await c.get("/api/bridge/status", headers={**B("PC-1"), "X-Bridge-Claude": "1"})
+    check(server.plate_watcher() == "PC-1", "a bridge without the claude CLI doesn't watch the plate")
+    hist.queue.op({"op": "add", "title": "mac job", "file": "print_jobs/cube.3mf", "session": "s2", "session_host": "MAC-1"}, "claude")
+    macjob = next(i for i in hist.queue.items() if i["title"] == "mac job")
+    hist.events.add("finished", macjob, "done")
+    seq = hist.events.load()["seq"] - 1
+    m = await (await c.get(f"/api/bridge/events?after={seq}", headers={**B("MAC-1"), "X-Bridge-Claude": "0"})).json()
+    p = await (await c.get(f"/api/bridge/events?after={seq}", headers={**B("PC-1"), "X-Bridge-Claude": "1"})).json()
+    check(m["events"] == [] and len(p["events"]) == 1, "its session's events go to a bridge that can tell Claude")
+    view = await (await c.get("/api/queue", headers=TOK)).json()
+    check(next(x for x in view["bridge"]["bridges"] if x["host"] == "MAC-1")["claude"] is False, "the page knows")
     # Dry run (1.6.3): a bridge that would only check leaves the print to a live one, unless it is the only one.
     for it in hist.queue.items():
         if (it.get("print") or {}).get("state") in stores.IN_FLIGHT:

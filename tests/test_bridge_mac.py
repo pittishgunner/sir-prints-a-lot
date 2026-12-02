@@ -342,6 +342,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 sys.modules.pop("Quartz", None)
             else:
                 sys.modules["Quartz"] = real_q
+        b.cfg["claude_exe"] = os.path.join(tmp, "no-claude")
+        check(not b.has_claude() and b._headers()["X-Bridge-Claude"] == "0", "no claude CLI: says so")
+        b.cfg["claude_exe"] = pc_file           # any existing file stands in for the CLI
+        check(b.has_claude() and b._headers()["X-Bridge-Claude"] == "1", "claude CLI there: says so")
         b.cfg["share_root"] = os.path.join(tmp, "nope")
         check(not b.share_ok(), "share not mounted: the bridge says so (and gets no prints)")
     finally:
