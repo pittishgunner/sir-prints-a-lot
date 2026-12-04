@@ -1,5 +1,5 @@
 name: Sir prints-a-lot
-version: "2.10.4"
+version: "2.11.0"
 slug: printer_share
 description: >-
   The 3D printer's camera, status, history and queue for family and friends
@@ -26,10 +26,11 @@ host_network: true
 map:
   - type: homeassistant_config
     read_only: false
-  # Read-only: print files (2.10: /share/<print_folder>, published by pshare) and
-  # downloads mirrored from a PC (/share/printer_files).
+  # Print files (2.10: /share/<print_folder>, published by pshare) and downloads
+  # mirrored from a PC (/share/printer_files). Written only in
+  # <print_folder>/makerworld and <print_folder>/.colors (2.11).
   - type: share
-    read_only: true
+    read_only: false
 ports:
   8766/tcp: 8766
 ports_description:
@@ -79,3 +80,6 @@ schema:
   plate_washed_entity: str?
   # Print files (2.10): the folder on HA's share for queued .3mf files, default "print_jobs".
   print_folder: str?
+  # MakerWorld downloads (2.11): the printer as MakerWorld names it ("P2S", "X1C", "A1"...),
+  # default "P2S": only profiles made for it are downloaded.
+  printer_model: str?

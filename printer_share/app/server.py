@@ -79,6 +79,7 @@ import re
 import secrets
 import sys
 import time
+import zipfile
 from datetime import datetime
 from html import escape as html_escape
 from pathlib import Path
@@ -95,6 +96,7 @@ from history import History, NOZZLE_STEADY
 from printfiles import PrintFiles, is_share_path
 from plate import Plate
 import makerworld
+import mwfiles
 from swaps import Swaps
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -134,6 +136,11 @@ BRIDGE_ONLINE_S = 90
 BRIDGE_MIN = (1, 6)
 # Folder on HA's share for queued print files (printfiles.py); the downloads folder comes second.
 PRINT_FOLDER = (OPTIONS.get("print_folder") or "print_jobs").strip().strip("/\\") or "print_jobs"
+# MakerWorld downloads (2.11): only profiles made for this printer ("P2S", as MakerWorld names it).
+PRINTER_MODEL = (OPTIONS.get("printer_model") or "P2S").strip() or "P2S"
+SHARE = Path("/share")
+MW_DIR = f"{PRINT_FOLDER}/makerworld"         # <profile instance id>/<file per plate> + index.json
+COLORS_DIR = f"{PRINT_FOLDER}/.colors"         # <item id>/<file name>: recoloured copies the bridges print
 
 
 def bridge_token() -> str:
@@ -1080,6 +1087,178 @@ def queue_payload(app) -> dict:
     return out
 
 
+# ---------------------------------------------------------- MakerWorld files (2.11)
+
+def _write_plates(rel_dir: str, name: str, data: bytes) -> dict[int, str]:
+    """A downloaded profile on the share: one file per plate (a single-plate
+    project as it is), and index.json {plate: share path}. Written to temp
+    names and renamed, so a half-written file is never queued."""
+    base = SHARE.joinpath(*rel_dir.split("/"))
+    base.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r"\.3mf$", "", name, flags=re.I).strip() or "makerworld"
+    plates = mwfiles.plate_info(data)
+    out: dict[int, str] = {}
+    for p in plates or [{"index": 1, "name": ""}]:
+        n = p["index"]
+        if len(plates) > 1:
+            label = re.sub(r"[^\w\- ]+", "", p["name"]).strip()[:40]
+            fname = f"{stem}_{n:02d}{'_' + label if label else ''}.3mf"
+            body = mwfiles.split(data, n)
+        else:
+            fname, body = f"{stem}.3mf", data
+        tmp = base / f".{fname}.part"
+        tmp.write_bytes(body)
+        os.replace(tmp, base / fname)
+        out[n] = f"{rel_dir}/{fname}"
+    (base / "index.json").write_text(json.dumps({str(k): v for k, v in out.items()}))
+    return out
+
+
+def _read_plates(rel_dir: str) -> dict[int, str] | None:
+    """The files of a profile downloaded before, if they are all still there."""
+    try:
+        idx = json.loads(SHARE.joinpath(*rel_dir.split("/"), "index.json").read_text())
+        out = {int(k): str(v) for k, v in idx.items()}
+    except (OSError, ValueError, AttributeError):
+        return None
+    return out if out and all(SHARE.joinpath(*v.split("/")).is_file() for v in out.values()) else None
+
+
+async def makerworld_files(app, info: dict) -> dict[int, str]:
+    """{plate: share path} of a MakerWorld profile, downloaded (once) with the
+    account's Bambu Cloud token and split into single-plate files."""
+    inst = int(info["instance_id"])
+    rel_dir = f"{MW_DIR}/{inst}"
+    have = await asyncio.to_thread(_read_plates, rel_dir)
+    if have:
+        return have
+    try:
+        creds = await asyncio.to_thread(app["history"]._cloud_credentials)
+    except RuntimeError as err:
+        raise PermissionError(str(err)) from None
+    if not creds:
+        raise PermissionError("the Bambu Lab integration has no cloud login (LAN mode)")
+    name, data = await makerworld.download(app["http"], creds[0], creds[1], inst)
+    files = await asyncio.to_thread(_write_plates, rel_dir, name, data)
+    log.info("MakerWorld: profile %s downloaded to the share (%d KB, %d plate file(s))", inst, len(data) // 1024, len(files))
+    return files
+
+
+def _cleanup_files(items: list[dict]):
+    """Remove downloaded profiles no queue item names any more (done items
+    leave the queue after 7 days) and recoloured copies older than 2 days."""
+    used = {str(i.get("file") or "") for i in items}
+    mw = SHARE.joinpath(*MW_DIR.split("/"))
+    if mw.is_dir():
+        for d in mw.iterdir():
+            if d.is_dir() and not any(u.startswith(f"{MW_DIR}/{d.name}/") for u in used) \
+                    and time.time() - d.stat().st_mtime > 24 * 3600:
+                for f in d.iterdir():
+                    f.unlink(missing_ok=True)
+                d.rmdir()
+                log.info("MakerWorld: removed the files of profile %s (no queue item uses them)", d.name)
+    cdir = SHARE.joinpath(*COLORS_DIR.split("/"))
+    if cdir.is_dir():
+        for d in cdir.iterdir():
+            files = list(d.iterdir()) if d.is_dir() else [d]
+            if all(time.time() - f.stat().st_mtime > 2 * 24 * 3600 for f in files):
+                for f in files:
+                    f.unlink(missing_ok=True)
+                if d.is_dir():
+                    d.rmdir()
+
+
+def _hex(c) -> str:
+    return str(c or "").lstrip("#").upper()[:6]
+
+
+async def colored_job(app, job: dict) -> dict:
+    """A claimed print whose colours were picked on the page: check the AMS
+    still holds those filaments, write the recoloured copy, and give the bridge
+    that file. ValueError = refuse (with the reason)."""
+    colors = job.get("colors") or {}
+    if not colors:
+        return job
+    trays = {t["slot"]: t for t in await app["history"].trays(with_empty=True)}
+    want = {}
+    for fid, c in colors.items():
+        t = trays.get(c.get("slot"))
+        if not t or t.get("empty"):
+            raise ValueError(f"{c.get('slot')} is empty now: pick the colours again")
+        if _hex(t.get("color")) != _hex(c.get("color")) or str(t.get("type") or "") != str(c.get("type") or ""):
+            raise ValueError(f"{c['slot']} holds another filament now ({t.get('name') or t.get('type')}): pick the colours again")
+        want[int(fid)] = "#" + _hex(t.get("color"))
+    src = app["printfiles"].local(job.get("file"))
+    # The file keeps its name: Studio names the print job (and so the history entry) after it.
+    iid = re.sub(r"[^\w-]", "", str(job["id"]))
+    rel = f"{COLORS_DIR}/{iid}/{str(job['file']).split('/')[-1]}"
+    dst = SHARE.joinpath(*rel.split("/"))
+
+    def write():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.part")
+        mwfiles.recolor(src, tmp, want)
+        os.replace(tmp, dst)
+    try:
+        await asyncio.to_thread(write)
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as err:
+        raise ValueError(f"couldn't apply the picked colours ({type(err).__name__})") from None
+    return {**job, "file": rel}
+
+
+async def queue_colors(request: web.Request, body: dict) -> web.Response:
+    """{"op": "colors", "id", "colors": {"<filament id>": "A2", ...}}: the AMS
+    tray each filament prints from; {} = as in the file. Each tray once, and
+    every filament of the item (Studio maps the rest by itself and may take a
+    picked tray otherwise)."""
+    hist, pf = request.app["history"], request.app["printfiles"]
+    iid = str(body.get("id") or "")
+    it = next((i for i in hist.queue.items() if i.get("id") == iid), None)
+    if it is None:
+        raise web.HTTPNotFound(text="no such item")
+    picks = body.get("colors") or {}
+    if not isinstance(picks, dict):
+        raise web.HTTPBadRequest(text="colors must be an object")
+    out = {}
+    if picks:
+        if not it.get("file"):
+            raise web.HTTPBadRequest(text="only an item with a .3mf on the share can get colours")
+        fils = item_filaments(it, pf)
+        ids = {str(f["id"]) for f in fils if f.get("id")}
+        if not ids or set(map(str, picks)) != ids:
+            raise web.HTTPBadRequest(text="pick a tray for every filament of the file")
+        slots = [str(v) for v in picks.values()]
+        if len(set(slots)) != len(slots):
+            raise web.HTTPBadRequest(text="each AMS tray once: Studio puts one filament on a tray")
+        trays = {t["slot"]: t for t in await hist.trays()}
+        for fid, slot in picks.items():
+            t = trays.get(str(slot))
+            if not t or slot == "Ext":
+                raise web.HTTPBadRequest(text=f"{slot} isn't a loaded AMS tray")
+            out[str(fid)] = {"slot": t["slot"], "color": _hex(t.get("color")), "type": t.get("type") or "",
+                             "name": (t.get("name") or "")[:40]}
+    try:
+        await asyncio.to_thread(hist.queue.set_colors, iid, out)
+    except KeyError:
+        raise web.HTTPNotFound(text="no such item")
+    except ValueError as err:
+        raise web.HTTPConflict(text=str(err))
+    who_ = who(request)
+    log.info("Queue colours of %s by %s (%s): %s", iid, who_, client_ip(request),
+             ", ".join(f"{k}->{v['slot']}" for k, v in out.items()) or "as in the file")
+    await audit(request, "queue colours", it.get("title") or iid)
+    asyncio.create_task(hist.publish(force=True))
+    return web.json_response(queue_payload(request.app))
+
+
+def item_filaments(it: dict, pf) -> list[dict]:
+    """The filaments an item prints with, each with its project filament id:
+    MakerWorld's list for that plate, else what the .3mf says."""
+    if it.get("file") and any(f.get("id") for f in it.get("filaments") or []):
+        return it["filaments"]
+    return [f for f in ((pf.info(it.get("file")) or {}).get("filaments") or []) if f.get("id")]
+
+
 async def print_blockers(app) -> list[str]:
     """Why a print can't be sent right now (empty = OK)."""
     st = await current_status(app)
@@ -1100,7 +1279,8 @@ async def queue_get(request: web.Request) -> web.Response:
 
 
 async def queue_op(request: web.Request) -> web.Response:
-    """Up next: {"op": "add", "title", "note", "link", "minutes"}, {"op": "order", "ids": [...]}
+    """Up next: {"op": "add", "title", "note", "link", "minutes"}, {"op": "order", "ids": [...]},
+    {"op": "colors", "id", "colors": {"<filament id>": "A2"}} (2.11, queue_colors)
     or {"op": "move"|"remove"|"done"|"requeue"|"edit", "id", ...}."""
     body = await json_body(request)
     hist = request.app["history"]
@@ -1129,6 +1309,8 @@ async def queue_op(request: web.Request) -> web.Response:
             if host:
                 body["session_host"] = host
     need(request, "print" if body.get("op") in ("print", "print_cancel") else "queue.edit")
+    if body.get("op") == "colors":
+        return await queue_colors(request, body)
     if body.get("op") == "reprint":
         # {"op": "reprint", "run": "<history id>"}: the past print goes to the end of the queue.
         run = str(body.get("run") or "")
@@ -1168,20 +1350,54 @@ async def queue_op(request: web.Request) -> web.Response:
         await audit(request, body["op"].replace("_", " "), item.get("title") or iid)
         return web.json_response(queue_payload(request.app))
     extra = None
+    plate_items: list[tuple[dict, dict]] = []      # MakerWorld plates on the share: (body, extra) per item
     if body.get("op") == "add":
         # A MakerWorld link: its design id ties the item to the real print
         # (history.py), and MakerWorld gives name, picture, time and filaments.
+        # 2.11: a profile made for this printer is downloaded to the share, one item per plate.
         design, profile = makerworld.parse(str(body.get("link") or ""))
         if design:
             extra = {"design_id": design}
-            info = await makerworld.fetch(request.app["http"], design, profile)
+            info = await makerworld.fetch(request.app["http"], design, profile, PRINTER_MODEL)
             if info:
                 if not str(body.get("title") or "").strip() and info.get("title"):
                     body["title"] = info["title"]
-                extra["mw"] = {k: info[k] for k in ("title", "instance_id", "profile", "prediction", "weight") if k in info}
+                extra["mw"] = {k: info[k] for k in ("title", "instance_id", "profile", "prediction", "weight", "printer")
+                               if k in info}
                 extra["filaments"] = info.get("filaments")
-                raw = await makerworld.cover(request.app["http"], info.get("covers") or [])
-                extra["thumb"] = await hist._save_thumb(raw) if raw else None
+                files, why = None, None
+                if info.get("printer") == PRINTER_MODEL and info.get("instance_id"):
+                    try:
+                        files = await makerworld_files(request.app, info)
+                    except PermissionError as err:
+                        why = str(err)
+                    except (RuntimeError, ValueError, OSError, zipfile.BadZipFile) as err:
+                        why = f"the download failed ({str(err)[:120] or type(err).__name__})"
+                        log.warning("MakerWorld: profile %s: %s", info["instance_id"], why)
+                elif info.get("printer"):
+                    why = (f"this profile is made for the {info['printer']}; pick a {PRINTER_MODEL} profile on MakerWorld"
+                           if PRINTER_MODEL in (info.get("for_printer") or [])
+                           else f"MakerWorld has no {PRINTER_MODEL} profile of it (only {', '.join(info.get('for_printer') or [])})")
+                if info.get("default_printer") and files:
+                    extra["mw"]["note"] = f"the default profile is for the {info['default_printer']}, so the most printed {PRINTER_MODEL} one was taken"
+                if why:
+                    extra["mw"]["no_file"] = why
+                if files:
+                    plates = {p["index"]: p for p in info.get("plates") or []}
+                    if len(files) > 1 and not str(body.get("project") or "").strip():
+                        body["project"] = (info.get("title") or body.get("title") or "MakerWorld")[:80]
+                    for n, path in sorted(files.items()):
+                        p = plates.get(n) or {}
+                        b = {**body, "file": path}
+                        if len(files) > 1:
+                            b["title"] = f"{body['title'].strip()} · {p.get('name') or f'plate {n}'}"[:200]
+                        e = {**extra, "mw": {**extra["mw"], "plate": n, "plates": len(files),
+                                             **{k: p[k] for k in ("prediction", "weight") if p.get(k)}},
+                             "filaments": p.get("filaments") or extra.get("filaments")}
+                        plate_items.append((b, e))
+                else:
+                    raw = await makerworld.cover(request.app["http"], info.get("covers") or [])
+                    extra["thumb"] = await hist._save_thumb(raw) if raw else None
             elif not str(body.get("title") or "").strip():
                 raise web.HTTPBadGateway(text="Couldn't read that MakerWorld page right now; type a name and add it again.")
     before = {i.get("id"): i.get("title") for i in hist.queue.items()}
@@ -1190,7 +1406,12 @@ async def queue_op(request: web.Request) -> web.Response:
             # Projects (2.4) are given by name; a new name makes a new project.
             name = str(body.get("project") or "").strip()
             body["project"] = await asyncio.to_thread(hist.projects.ensure, name, by) if name else ""
-        await asyncio.to_thread(hist.queue.op, body, by, extra)
+        if plate_items:
+            for b, e in plate_items:
+                await asyncio.to_thread(hist.queue.op, {**b, "project": body.get("project", "")}, by, e)
+            body["file"] = plate_items[0][0]["file"]       # previews at once (below)
+        else:
+            await asyncio.to_thread(hist.queue.op, body, by, extra)
     except KeyError:
         raise web.HTTPNotFound(text="no such item")
     except ValueError as err:
@@ -1455,6 +1676,11 @@ async def bridge_next(request: web.Request) -> web.Response:
         bad = file_problem(pf, job.get("file"))
         if bad:
             why.append(bad)
+        if not why and job.get("colors"):
+            try:
+                job = await colored_job(request.app, job)        # 2.11: the copy with the picked colours
+            except ValueError as err:
+                why.append(str(err))
         if why:
             # Things changed since the button was pressed.
             msg = "Not sent: " + ", ".join(why) + "."
@@ -1536,6 +1762,7 @@ async def print_files_loop(app):
                 log.info("Print files: %d .3mf on HA's share (%s, printer_files)", n, PRINT_FOLDER)
                 first = False
             await expire_stale_prints(app["history"])      # also when no bridge polls any more
+            await asyncio.to_thread(_cleanup_files, app["history"].queue.items())
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001

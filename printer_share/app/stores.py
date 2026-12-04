@@ -33,7 +33,11 @@ queue.json   {"items": [{"id": "q<ms>", "title", "note", "link", "by", "added", 
              "design_id" = MakerWorld design (1.18): from a MakerWorld link or the
              re-printed run; a starting print whose Bambu Cloud task has that
              designId is this item even under another name. "mw" = {title,
-             instance_id, profile, prediction, weight} read from MakerWorld.
+             instance_id, profile, prediction, weight, printer} read from MakerWorld;
+             2.11: + plate, plates (one item per plate of a downloaded profile),
+             no_file (why a profile wasn't downloaded), note. "colors" (2.11) =
+             {"<project filament id>": {slot, color, type, name}}: the AMS tray
+             each filament prints from (server.py colored_job).
 events.json  {"seq": n, "events": [{"seq", "type", "item", "title", "session",
                                     "message", "at"}]}: what the print bridge
              relays to Claude sessions; last 200 kept.
@@ -458,6 +462,23 @@ class Queue(JsonFile):
             data["items"].append(item)
             return dict(item)
         return self.write(mutate)
+
+    def set_colors(self, iid: str, colors: dict[str, dict]) -> dict:
+        """Colours chosen on the page (2.11): {"<filament id>": {"slot", "color",
+        "type", "name"}}, the AMS tray each of the file's filaments prints from
+        ({} = as in the file). Only for queued items."""
+        def mutate(data):
+            it = next((i for i in data["items"] if i.get("id") == iid), None)
+            if it is None:
+                raise KeyError("no such item")
+            if it.get("status") != "queued" or (it.get("print") or {}).get("state") in IN_FLIGHT:
+                raise ValueError("only a waiting item's colours can change")
+            if colors:
+                it["colors"] = colors
+            else:
+                it.pop("colors", None)
+            return it
+        return copy.deepcopy(self.write(mutate))
 
     def set_thumb(self, path: str, name: str | None, top: str | None = None) -> int:
         """A file's previews (from the bridge, now or before): every item with

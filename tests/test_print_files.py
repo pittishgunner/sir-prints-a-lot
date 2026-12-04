@@ -99,7 +99,7 @@ check(n == 5 and paths[0].startswith("print_jobs/") and "printer_files/.hidden/x
       and not any(p.endswith(".part") for p in paths), f"5 files, print folder first, no hidden or .part -> {paths}")
 f = pf.info("print_jobs/cube.3mf")
 check(f and f["plates"] == 1 and f["prediction"] == 5400 and f["weight"] == 42.5
-      and f["filaments"] == [{"color": "#FFFFFF", "type": "PETG", "grams": 42.5}], f"read from the 3mf -> {f}")
+      and f["filaments"] == [{"id": 1, "color": "#FFFFFF", "type": "PETG", "grams": 42.5}], f"read from the 3mf -> {f}")
 check(pf.match("Cube")["path"] == "print_jobs/cube.3mf", "match: the print folder wins over a download of the same name")
 check(pf.match("vase")["path"] == "printer_files/models/vase.3mf", "match finds downloads too")
 check(pf.info("print_jobs/two_plates.3mf")["plates"] == 2, "plate count")

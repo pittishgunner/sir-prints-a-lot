@@ -1317,8 +1317,9 @@ const PRINT_LABEL = {requested: 'Waiting for a print bridge…', claimed: 'A pri
 // Why the Print button is off (empty = can print).
 function printBlockers(it, v) {
     const why = [];
-    if (!it.file_name) why.push(it.from_run || it.design_id ? 'no .3mf for it on the share (start it from Bambu Handy)'
-                                            : 'no file attached (Claude sessions add the .3mf)');
+    if (!it.file_name) why.push((it.mw || {}).no_file ? `no file: ${it.mw.no_file} (start it from Bambu Handy)`
+                                : it.from_run || it.design_id ? 'no .3mf for it on the share (start it from Bambu Handy)'
+                                : 'no file attached (Claude sessions add the .3mf)');
     else if (it.file_state === 'legacy') why.push('its file is still on one computer (a print bridge 1.6 there copies it to the share)');
     else if (it.file_state === 'missing') why.push('its file is not on the share any more');
     else if ((it.fileinfo || {}).plates > 1) why.push(`the file has ${it.fileinfo.plates} plates and the bridge prints single-plate files only`);
@@ -1530,11 +1531,22 @@ function renderQueue(v) {
         const l2 = el('div', 'l2');
         const facts = [];
         if (fils.length || g) {
-            const sp = el('span', 'fil');
-            for (const f of fils.slice(0, 6)) sp.appendChild(dot(f.color));
+            // 2.11: the AMS trays picked for the file's filaments show as their colours, "A2" under each.
+            const cols = it.colors || {};
+            const pickable = !isPrinting && can('queue.edit') && it.file_name && colorFilaments(it).length
+                && !IN_FLIGHT.includes((it.print || {}).state);
+            const sp = el(pickable ? 'button' : 'span', 'fil' + (pickable ? ' pick' : '') + (it.colors ? ' picked' : ''));
+            for (const f of fils.slice(0, 6)) {
+                const c = f.id && cols[f.id];
+                const d = dot(c ? `#${c.color}` : f.color);
+                if (c) { const w = el('span', 'fslot'); w.append(d, el('small', '', c.slot)); sp.appendChild(w); } else sp.appendChild(d);
+            }
             if (g) sp.append(grams(g));
             sp.title = fils.map(f => [f.name ? filName(f.name) : f.type, grams(num(f.grams)),
-                                      money(num(f.cost), (historyData || {}).currency)].filter(Boolean).join(' · ')).join('\n');
+                                      money(num(f.cost), (historyData || {}).currency),
+                                      f.id && cols[f.id] ? `→ ${cols[f.id].slot} ${cols[f.id].name}` : null].filter(Boolean).join(' · ')).join('\n')
+                + (pickable ? `\n\nClick to pick the AMS tray (colour) for each filament${it.colors ? '' : ' (now: Studio picks)'}.` : '');
+            if (pickable) { sp.type = 'button'; sp.addEventListener('click', () => pickColors(it)); }
             facts.push(sp);
         }
         if (num(run.cost) !== null) facts.push(el('span', '', money(run.cost, (historyData || {}).currency)));
@@ -1553,7 +1565,13 @@ function renderQueue(v) {
             meta.push(el('span', '', `↻ of ${run.start ? dayClock(toDate(run.start)) : 'an earlier print'} ${mark}`));
         }
         if (it.file_name) meta.push(el('span', '', it.file_name));
-        else if (it.from_run || it.design_id) meta.push(el('span', 'warn', 'no .3mf on the share: start it from Bambu Handy'));
+        else if (it.from_run || it.design_id) {
+            const w = el('span', 'warn', mw.no_file ? `no file: ${mw.no_file}; start it from Bambu Handy`
+                                                     : 'no .3mf on the share: start it from Bambu Handy');
+            if (mw.no_file) w.title = 'Bambu Handy converts MakerWorld profiles for your printer in Bambu’s cloud; the page can only print a profile made for it.';
+            meta.push(w);
+        }
+        if (mw.note) meta.push(el('span', 'mut', mw.note));
         if (it.link) {
             const a = el('a', '', /makerworld\.com/.test(it.link) ? 'MakerWorld ↗' : 'link ↗');
             a.href = it.link; a.target = '_blank'; a.rel = 'noopener noreferrer';
@@ -1734,6 +1752,89 @@ When the printer is idle, the plate is marked clear (by you or the camera) and t
     } else bar.hidden = true;
 }
 
+// Colours (2.11): which AMS tray each of the file's filaments prints from.
+// Bambu Studio maps one filament per tray by type and colour, so the bridge
+// prints a copy of the file recoloured to the picked trays (server.py
+// colored_job); every filament needs a tray, each tray once.
+function colorFilaments(it) {
+    const own = (it.filaments || []).filter(f => f.id);
+    return own.length ? own : ((it.fileinfo || {}).filaments || []).filter(f => f.id);
+}
+
+function amsTrays() {
+    const s = lastStatus || {};
+    return ['tray_1', 'tray_2', 'tray_3', 'tray_4'].map((k, i) => ({slot: `A${i + 1}`, t: s[k]}))
+        .filter(x => x.t && !x.t.empty);
+}
+
+function pickColors(it) {
+    const fils = colorFilaments(it), trays = amsTrays(), cur = it.colors || {};
+    const dlg = el('dialog', 'cdlg');
+    dlg.appendChild(el('h3', '', `Colours: ${(it.title || '').replace(/_/g, ' ')}`));
+    dlg.appendChild(el('p', 'mut', 'Pick the AMS tray for each filament. Bambu Studio puts one filament on a tray, so each tray once. '
+        + 'The print bridge prints a copy of the file in these colours; if the AMS changes before ▶, the print is refused and you pick again.'));
+    if (!trays.length) dlg.appendChild(el('p', 'warn', 'The AMS trays can’t be read right now.'));
+    const sels = [];
+    const grid = el('div', 'cgrid');
+    for (const f of fils) {
+        const type = (f.type || f.name || '').split(' ')[0].toUpperCase();
+        const row = el('div', 'crow');
+        const from = el('span', 'cfrom');
+        from.append(dot(f.color), ` ${f.type || f.name || 'Filament'} ${f.id}`, f.grams ? el('small', '', ` ${grams(num(f.grams))}`) : '');
+        const sel = el('select');
+        sel.appendChild(new Option('— pick a tray —', ''));
+        for (const {slot, t} of trays) {
+            const same = !type || (t.type || '').toUpperCase() === type;
+            const o = new Option(`${slot} · ${t.name || t.type || '?'}${same ? '' : ` (${t.type}, not ${type})`}`, slot);
+            o.disabled = !same;
+            sel.appendChild(o);
+        }
+        sel.value = (cur[f.id] || {}).slot || '';
+        const to = dot(null);
+        const paint = () => { const tr = trays.find(x => x.slot === sel.value); to.style.background = tr ? tr.t.color : ''; to.classList.toggle('none', !tr); };
+        sel.addEventListener('change', () => { paint(); check(); });
+        paint();
+        sels.push([f.id, sel]);
+        row.append(from, el('span', 'arrow', '→'), sel, to);
+        grid.appendChild(row);
+    }
+    dlg.appendChild(grid);
+    const msg = el('p', 'warn', '');
+    dlg.appendChild(msg);
+    const bar = el('div', 'cbar');
+    const save = el('button', 'pri', 'Save'), clear = el('button', '', 'As in the file'), cancel = el('button', '', 'Cancel');
+    [save, clear, cancel].forEach(b => { b.type = 'button'; });
+    clear.title = 'Forget the picks: Studio maps the file’s colours to the AMS by itself';
+    clear.disabled = !it.colors;
+    bar.append(save, clear, cancel);
+    dlg.appendChild(bar);
+    function check() {
+        const vals = sels.map(([, s]) => s.value);
+        const dup = vals.filter((v, i) => v && vals.indexOf(v) !== i);
+        msg.textContent = dup.length ? `${dup[0]} is picked twice: each tray once.` : vals.some(v => !v) ? 'Pick a tray for every filament.' : '';
+        save.disabled = !!msg.textContent;
+    }
+    check();
+    const send = async colors => {
+        save.disabled = clear.disabled = true;
+        const resp = await fetch('api/queue', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                               body: JSON.stringify({op: 'colors', id: it.id, colors})}).catch(() => null);
+        if (resp && resp.ok) { renderQueue(await resp.json()); dlg.close(); }
+        else {
+            const why = resp ? await resp.text() : 'Could not save.';
+            check();
+            msg.textContent = why;
+            clear.disabled = !it.colors;
+        }
+    };
+    save.addEventListener('click', () => send(Object.fromEntries(sels.map(([id, s]) => [id, s.value]))));
+    clear.addEventListener('click', () => send({}));
+    cancel.addEventListener('click', () => dlg.close());
+    dlg.addEventListener('close', () => dlg.remove());
+    document.body.appendChild(dlg);
+    dlg.showModal();
+}
+
 function editEstimate(btn, it) {
     const inp = el('input', 'est-in');
     inp.placeholder = '2h 30m';
@@ -1833,6 +1934,9 @@ $('qadd').addEventListener('submit', async ev => {
     $('qmin').classList.remove('bad');
     const btn = ev.submitter || $('qadd').querySelector('button');
     btn.disabled = true;
+    const label = btn.textContent;
+    // 2.11: a MakerWorld profile for this printer is downloaded to the share first (a few seconds).
+    if (MW_LINK.test(link)) { btn.textContent = 'Getting it…'; btn.title = 'Reading MakerWorld and downloading the profile'; }
     try {
         const resp = await fetch('api/queue', {method: 'POST', headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({op: 'add', title, note: $('qnote').value.trim(), link, minutes: minutes || '',
@@ -1845,6 +1949,8 @@ $('qadd').addEventListener('submit', async ev => {
         alert('Could not add it (no connection).');
     } finally {
         btn.disabled = false;
+        btn.textContent = label;
+        btn.title = '';
     }
 });
 

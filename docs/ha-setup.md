@@ -256,3 +256,13 @@ app reads it itself (details, previews, re-prints also find the downloads in
 `printer_files`). Any computer that runs the print bridge and has the share
 mounted can print: run it on more than one if you like (the page lists each).
 Moving from another printer app: `tools/import_app/import_app.py`.
+
+**MakerWorld links (2.11)**: a link pasted in Up next downloads the profile's project
+to `<print_folder>/makerworld/<profile id>/` (one file per plate, removed a day after
+no queue item uses it), when the profile is made for your printer: option
+`printer_model`, as MakerWorld names it (default `P2S`; e.g. `X1C`, `P1S`, `A1`).
+The download uses the Bambu Lab integration's cloud login, so it needs the
+integration signed in to Bambu Cloud (not LAN mode). Profiles for other printers
+stay reminders (start them from Bambu Handy). Colours picked on the page are
+written to a copy in `<print_folder>/.colors/` when a bridge takes the print. The
+app writes nothing else on the share.

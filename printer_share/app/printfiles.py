@@ -1,9 +1,12 @@
 """Print files on Home Assistant's share (2.10): the app reads them itself.
 
-Every .3mf that can be printed from the page lives under /share (mapped
-read-only into the app): first the print folder (option `print_folder`,
-default "print_jobs"; Claude sessions publish queued files there with pshare),
-then the downloads folder files.py offers ("printer_files", mirrored from a PC).
+Every .3mf that can be printed from the page lives under /share: first the
+print folder (option `print_folder`, default "print_jobs"; Claude sessions
+publish queued files there with pshare), then the downloads folder files.py
+offers ("printer_files", mirrored from a PC). The app writes only two folders
+of the print folder itself (2.11): makerworld/<profile> (downloaded MakerWorld
+profiles, one file per plate) and .colors (an item's copy with the colours
+picked on the page, made when a bridge takes the print).
 A file is named by its path relative to /share with forward slashes
 ("print_jobs/cube.3mf"): the same name for every print bridge, which maps it to
 its own mount of the share (\\\\<ha>\\share on Windows, /Volumes/share on a Mac),
@@ -26,6 +29,8 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path, PurePosixPath
+
+from mwfiles import project_filaments
 
 MAX_FILES = 5000
 SKIP_DIRS = {"__pycache__", ".git", "node_modules"}
@@ -72,11 +77,40 @@ def read_3mf(path) -> dict:
                         grams = round(float(f.get("used_g") or 0), 2) or None
                     except ValueError:
                         grams = None
-                    fils.append({"color": color[:9] if re.fullmatch(r"#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?", color) else None,
+                    try:
+                        fid = int(f.get("id"))
+                    except (TypeError, ValueError):
+                        fid = None
+                    fils.append({"id": fid, "color": color[:9] if re.fullmatch(r"#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?", color) else None,
                                  "type": str(f.get("type") or "")[:20] or None, "grams": grams})
                 if fils:
                     info["filaments"] = fils[:16]
+        if not info.get("filaments") and len(plates) <= 1 and "Metadata/project_settings.config" in names:
+            # Not sliced (a MakerWorld project, 2.11): the filaments its objects use, from the
+            # objects' extruders; painted objects can use any of them, so then all.
+            fils = project_filaments(z)
+            used = None
+            if "Metadata/model_settings.config" in names and not _painted(z, names):
+                root = ET.fromstring(z.read("Metadata/model_settings.config"))
+                used = {int(m.get("value")) for m in root.iter("metadata")
+                        if m.get("key") == "extruder" and str(m.get("value") or "").isdigit()}
+            fils = [f for f in fils if not used or f["id"] in used]
+            if fils:
+                info["filaments"] = fils[:16]
     return {k: v for k, v in info.items() if v}
+
+
+def _painted(z: zipfile.ZipFile, names: list[str]) -> bool:
+    """Whether any object carries colour painting (then any filament may be used)."""
+    for n in names:
+        if n.startswith("3D/") and n.endswith(".model"):
+            with z.open(n) as f:
+                tail = b""
+                while chunk := f.read(1 << 20):
+                    if b"paint_color" in tail + chunk or b"mmu_segmentation" in tail + chunk:
+                        return True
+                    tail = chunk[-20:]
+    return False
 
 
 def read_previews(path) -> tuple[bytes | None, bytes | None]:

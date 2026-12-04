@@ -349,6 +349,32 @@
   .q .t .l2 { font-size: 12px; }
   .q .t .l2 .fil { display: inline-flex; align-items: center; gap: 3px; vertical-align: -1px; }
   .q .t .l2 .fil .dot { width: 8px; height: 8px; }
+  /* 2.11: the filament dots open the colour picker; a picked tray shows its colour with "A2" under it. */
+  .q .t .l2 button.fil { font: inherit; color: inherit; background: none; border: 1px dashed var(--line); border-radius: 7px;
+                         padding: 1px 6px; cursor: pointer; }
+  .q .t .l2 button.fil:hover { border-color: var(--green); }
+  .q .t .l2 .fil.picked { border-style: solid; border-color: var(--green); }
+  .q .t .l2 .fslot { display: inline-flex; flex-direction: column; align-items: center; line-height: 1; }
+  .q .t .l2 .fslot small { font-size: 8px; color: var(--muted); margin-top: 1px; }
+  dialog.cdlg { background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 14px; padding: 18px;
+                max-width: min(560px, 94vw); }
+  dialog.cdlg::backdrop { background: rgba(0, 0, 0, .55); }
+  dialog.cdlg h3 { margin: 0 0 6px; font-size: 16px; }
+  dialog.cdlg p { font-size: 13px; margin: 6px 0; }
+  dialog.cdlg .mut { color: var(--muted); }
+  dialog.cdlg .warn { color: var(--warn); min-height: 1em; }
+  dialog.cdlg .cgrid { display: grid; gap: 8px; margin: 12px 0; }
+  dialog.cdlg .crow { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.4fr) auto; gap: 8px; align-items: center; font-size: 13px; }
+  dialog.cdlg .cfrom { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+  dialog.cdlg .cfrom small { color: var(--muted); }
+  dialog.cdlg .arrow { color: var(--muted); }
+  dialog.cdlg select { background: var(--card2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 6px; min-width: 0; }
+  dialog.cdlg .dot { width: 12px; height: 12px; }
+  dialog.cdlg .dot.none { visibility: hidden; }
+  dialog.cdlg .cbar { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
+  dialog.cdlg .cbar button { background: var(--card2); color: var(--text); border: 1px solid var(--line); border-radius: 9px; padding: 7px 14px; cursor: pointer; }
+  dialog.cdlg .cbar button.pri { background: var(--green); color: #fff; border-color: var(--green); }
+  dialog.cdlg .cbar button:disabled { opacity: .45; cursor: default; }
   .q .t .l2 .mut { color: var(--muted); }
   .q .t .l3 { color: var(--muted); font-size: 12px; }
   .q .t .l4 { color: var(--dim); font-size: 11.5px; }
@@ -576,7 +602,9 @@
           <ul>
             <li><b>MakerWorld link</b> (best): paste the model's link and press Add. Name, picture, print time, grams and colours
               come from MakerWorld. A link ending in <code>#profileId-…</code> (what MakerWorld shows after you pick a profile)
-              uses that profile, otherwise the model's default one. Type a name too if you want your own.</li>
+              uses that profile, otherwise the model's default one (or, when the default is for another printer, the most printed
+              one for this printer). Type a name too if you want your own. A profile made for this printer is downloaded to
+              Home Assistant's share, so ▶ can print it; one with several plates becomes one row per plate, in one project.</li>
             <li><b>↻ on a past print</b> in Print history: puts it in the queue again with its picture, filaments, time and cost.
               ✓ there means it's already queued.</li>
             <li><b>Just a name</b>: a reminder line. Use the printer job's exact name, or it can't be ticked off by itself.</li>
@@ -588,6 +616,9 @@
           <ul>
             <li>Picture: click to enlarge. It's the past print's picture, the MakerWorld cover, or plate 1 of the .3mf
               (read from the file on the share within 2 minutes).</li>
+            <li><b>Colours</b>: click the colour dots of a row with a file to pick the AMS tray for each filament (each tray once).
+              The trays show as their colours with "A1"… under them, and the print uses them. If the AMS holds other
+              filament by the time it prints, it isn't sent and you pick again.</li>
             <li>Colour dots, grams, cost and profile; then the note; then where it comes from
               (<i>↻ of &lt;date&gt; ✓</i>), the file name or "start it from Bambu Handy", the MakerWorld link and who added it.</li>
             <li>Time on the right: your own (click to set it), else MakerWorld's, the sliced file's, or how long the same print took
@@ -602,8 +633,8 @@
               whichever is free takes the print). It only works for a single-plate .3mf on Home Assistant's share,
               with the plate marked clear, the printer online and idle, and a print bridge online. Hover ▶ to see what's missing,
               and "Print bridge online" for each computer.</li>
-            <li>MakerWorld prints and past prints without a .3mf on the share have no ▶: start them from Bambu Handy.
-              The queue still recognises them when they start.</li>
+            <li>MakerWorld profiles made for another printer, and past prints without a .3mf on the share, have no ▶: start
+              them from Bambu Handy (it converts profiles for your printer in Bambu's cloud). The queue still recognises them when they start.</li>
             <li><b>⏵ Auto-start</b> (switch in the Up next header): when the printer is idle, the plate is marked clear
               (by hand or by the camera check) and the bridge is online, the <i>first</i> item starts by itself after a
               30 s countdown. Cancel it on the bar above the list or with the phone notification's Cancel. A cancelled
