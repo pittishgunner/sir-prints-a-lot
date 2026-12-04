@@ -262,7 +262,10 @@ to `<print_folder>/makerworld/<profile id>/` (one file per plate, removed a day 
 no queue item uses it), when the profile is made for your printer: option
 `printer_model`, as MakerWorld names it (default `P2S`; e.g. `X1C`, `P1S`, `A1`).
 The download uses the Bambu Lab integration's cloud login, so it needs the
-integration signed in to Bambu Cloud (not LAN mode). Profiles for other printers
-stay reminders (start them from Bambu Handy). Colours picked on the page are
+integration signed in to Bambu Cloud (not LAN mode). A design with no profile for
+your printer: the profile for another printer is downloaded and the print bridge
+(1.6.6+) converts its copy with its own Bambu Studio's presets, as switching the
+printer in Studio does (2.11.2); a profile Studio can't convert is refused with
+the reason. Colours picked on the page are
 written to a copy in `<print_folder>/.colors/` when a bridge takes the print. The
 app writes nothing else on the share.

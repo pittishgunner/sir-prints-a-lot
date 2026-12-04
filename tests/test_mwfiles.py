@@ -248,14 +248,30 @@ async def current_status(app):
     return {"online": "on", "print_status": "idle", "plate_clear": "on"}
 
 
+P1S_ONLY = {"id": 78, "title": "Towel hook", "defaultInstanceId": 1, "instances": [inst(1, "P1S", 30, plates=2)]}
+
+
+def p1s_project() -> bytes:
+    """project(2) as a P1S project (2.11.2: converted by the print bridge)."""
+    out, zin = io.BytesIO(), zipfile.ZipFile(io.BytesIO(project(2)))
+    with zipfile.ZipFile(out, "w") as z:
+        for n in zin.namelist():
+            d = zin.read(n)
+            if n == "Metadata/project_settings.config":
+                d = json.dumps({**json.loads(d), "printer_model": "Bambu Lab P1S", "printer_settings_id": "Bambu Lab P1S 0.4 nozzle",
+                                "nozzle_diameter": ["0.4"]})
+            z.writestr(n, d)
+    return out.getvalue()
+
+
 async def fake_fetch(http, design_id, profile, printer=None):
-    return makerworld.pick(design, profile, printer)
+    return makerworld.pick(P1S_ONLY if design_id == 78 else design, profile, printer)
 
 
 async def fake_download(http, token, host, iid):
     CALLS["download"] += 1
-    assert token == "TOKEN" and iid == 3
-    return "Thing.3mf", src
+    assert token == "TOKEN" and iid in (1, 3)
+    return ("Towel.3mf", p1s_project()) if iid == 1 else ("Thing.3mf", src)
 
 
 server.current_status = current_status
@@ -277,6 +293,7 @@ async def http_tests():
     app.router.add_get("/api/bridge/next", server.bridge_next)
     app.router.add_get("/api/queue", server.queue_get)
     app.router.add_post("/api/queue", server.queue_op)
+    app.router.add_post("/login", server.login_submit)
     TOK = {"X-Bridge-Token": "T" * 64}
     c = TestClient(TestServer(app))
     await c.start_server()
@@ -350,6 +367,42 @@ async def http_tests():
               f"AMS changed: refused, pick again -> {it['print'].get('message')}")
         r = await c.post("/api/queue", json={"op": "colors", "id": first["id"], "colors": {}}, headers=TOK)
         check(r.status == 200 and "colors" not in hist.queue.items()[0], "{} forgets the picks")
+
+        # 2.11.2: no P2S profile on MakerWorld: the P1S one, converted by a print bridge 1.6.6+.
+        for it in list(hist.queue.items()):
+            hist.queue.op({"op": "remove", "id": it["id"]})
+        r = await c.post("/api/queue", json={"op": "add", "title": "", "link": "https://makerworld.com/en/models/78"}, headers=TOK)
+        items = hist.queue.items()
+        check(r.status == 200 and len(items) == 2 and all(i.get("file", "").startswith("print_jobs/makerworld/1/") for i in items),
+              f"a P1S-only design: downloaded, one item per plate -> {[i.get('file') for i in items]}")
+        mw = items[0]["mw"]
+        check(mw.get("convert_to") == "Bambu Lab P2S 0.4 nozzle" and mw.get("converted_from") == "P1S" and "converts" in mw.get("note", "")
+              and not mw.get("no_file"), f"marked for conversion, with a note -> {mw}")
+        await server.refresh_print_files(app)
+        server.BRIDGES.clear()
+        H_old = {**TOK, "X-Bridge-Host": "PC-1", "X-Bridge-Version": "1.6.5", "X-Bridge-Share": "ok"}
+        await c.get("/api/bridge/next", headers=H_old)
+        await c.post("/login", data={"username": "alex", "password": "pw-123456789"}, allow_redirects=False)
+        r = await c.post("/api/queue", json={"op": "print", "id": items[0]["id"]})
+        txt = await r.text()
+        check(r.status == 409 and "made for the P1S" in txt and "1.6.6" in txt, f"▶ with only an older bridge: says why -> {r.status} {txt}")
+        hist.queue.request_print(items[0]["id"], "test")      # as if it had been pressed before
+        r = await (await c.get("/api/bridge/next", headers=H_old)).json()
+        check(r.get("job") is None and hist.queue.items()[0]["print"]["state"] == "requested",
+              "a bridge that can't convert leaves it")
+        view = await (await c.get("/api/queue", headers=TOK)).json()
+        check(next(b for b in view["bridge"]["bridges"] if b["host"] == "PC-1")["convert"] is False, "the page knows it can't")
+        H_new = {**TOK, "X-Bridge-Host": "PC-2", "X-Bridge-Version": "1.6.6", "X-Bridge-Share": "ok", "X-Bridge-Convert": "1",
+                 "X-Bridge-Dry": "1"}
+        r = await (await c.get("/api/bridge/next", headers=H_new)).json()
+        job = r.get("job") or {}
+        check(job.get("id") == items[0]["id"] and job.get("convert_to") == "Bambu Lab P2S 0.4 nozzle",
+              "one that can takes it (even in Dry run: the other one can't) and is told what to convert it to")
+        hist.queue.report(items[0]["id"], "refused", "test", None, "PC-2")
+        r = await c.post("/api/queue", json={"op": "print", "id": items[1]["id"]})
+        check(r.status == 200 and hist.queue.items()[1]["print"]["state"] == "requested", "▶ with a bridge that can convert online: requested")
+        for it in list(hist.queue.items()):
+            hist.queue.op({"op": "remove", "id": it["id"]})
 
         # Clean-up: profiles nobody uses, old copies.
         for it in list(hist.queue.items()):

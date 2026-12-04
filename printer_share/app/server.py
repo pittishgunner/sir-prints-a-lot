@@ -136,8 +136,13 @@ BRIDGE_ONLINE_S = 90
 BRIDGE_MIN = (1, 6)
 # Folder on HA's share for queued print files (printfiles.py); the downloads folder comes second.
 PRINT_FOLDER = (OPTIONS.get("print_folder") or "print_jobs").strip().strip("/\\") or "print_jobs"
-# MakerWorld downloads (2.11): only profiles made for this printer ("P2S", as MakerWorld names it).
+# MakerWorld downloads (2.11): profiles made for this printer ("P2S", as MakerWorld names it);
+# 2.11.2: profiles for another printer too, converted by the print bridge (bridge/convert_3mf.py).
 PRINTER_MODEL = (OPTIONS.get("printer_model") or "P2S").strip() or "P2S"
+# Bambu Studio's name of it, where it isn't "Bambu Lab <MakerWorld's name>".
+STUDIO_MODELS = {"X1C": "Bambu Lab X1 Carbon", "A1M": "Bambu Lab A1 mini", "A1 MINI": "Bambu Lab A1 mini"}
+STUDIO_MODEL = STUDIO_MODELS.get(PRINTER_MODEL.upper(), f"Bambu Lab {PRINTER_MODEL}")
+BRIDGE_CONVERT = (1, 6, 6)
 SHARE = Path("/share")
 MW_DIR = f"{PRINT_FOLDER}/makerworld"         # <profile instance id>/<file per plate> + index.json
 COLORS_DIR = f"{PRINT_FOLDER}/.colors"         # <item id>/<file name>: recoloured copies the bridges print
@@ -992,7 +997,7 @@ def bridge_hosts(now: float | None = None) -> list[dict]:
         elif b.get("unable"):
             why = f"can't print right now: {b['unable']}"
         out.append({"host": host, "online": online, "usable": online and not why, "why": why, "dry": bool(b.get("dry")),
-                    "claude": b.get("claude", True), "confirm": b.get("confirm", True),
+                    "claude": b.get("claude", True), "confirm": b.get("confirm", True), "convert": bool(b.get("convert")),
                     "version": b.get("version"), "studio": b.get("studio"), "seen": round(b.get("seen", 0))})
     return out
 
@@ -1002,11 +1007,21 @@ def _sends(b: dict) -> bool:
     return not b["dry"] and b["confirm"]
 
 
-def may_claim(host: str) -> bool:
-    """A usable bridge may take the next print. One that wouldn't send it (Dry run: it only
-    checks; or one that can't read the printer Studio picked, like a Mac, 2.11.1) leaves it to a
-    usable bridge that would, and takes it when no such bridge is online."""
-    hosts = {b["host"]: b for b in bridge_hosts() if b["usable"]}
+def needs_convert(it: dict | None) -> bool:
+    """A MakerWorld profile made for another printer (2.11.2): only a bridge 1.6.6+ converts it."""
+    return bool(((it or {}).get("mw") or {}).get("convert_to"))
+
+
+def can_take(b: dict, it: dict | None) -> bool:
+    return b["usable"] and (not needs_convert(it) or b["convert"])
+
+
+def may_claim(host: str, it: dict | None = None) -> bool:
+    """A usable bridge may take the next print (`it`, when known). One that wouldn't send it
+    (Dry run: it only checks; or one that can't read the printer Studio picked, like a Mac,
+    2.11.1) leaves it to a usable bridge that would, and takes it when no such bridge is online.
+    Only bridges that can convert count for a print that needs it (2.11.2)."""
+    hosts = {b["host"]: b for b in bridge_hosts() if can_take(b, it)}
     me = hosts.get(host)
     if not me:
         return False
@@ -1044,7 +1059,7 @@ def bridge_info() -> dict:
     auto = BRIDGE.get("plate_auto") or {}
     return {"online": bool(usable), "host": ", ".join(b["host"] for b in usable) or None,
             "problem": None if usable else no_bridge_reason(),
-            "bridges": [{k: b[k] for k in ("host", "online", "usable", "why", "dry", "claude", "confirm", "version", "studio")} for b in hosts],
+            "bridges": [{k: b[k] for k in ("host", "online", "usable", "why", "dry", "claude", "confirm", "convert", "version", "studio")} for b in hosts],
             "version": usable[0]["version"] if usable else None, "studio": usable[0]["studio"] if usable else None,
             "plate_auto_at": round(auto["at"]) if auto.get("at") else None, "plate_auto_reason": auto.get("reason")}
 
@@ -1128,6 +1143,16 @@ def _read_plates(rel_dir: str) -> dict[int, str] | None:
     except (OSError, ValueError, AttributeError):
         return None
     return out if out and all(SHARE.joinpath(*v.split("/")).is_file() for v in out.values()) else None
+
+
+def convert_target(path: str) -> str:
+    """The Studio printer preset a project made for another printer becomes
+    (2.11.2): this printer with the project's nozzle, "Bambu Lab P2S 0.4 nozzle".
+    The print bridge checks Studio allows it and converts its copy."""
+    with zipfile.ZipFile(SHARE.joinpath(*path.split("/"))) as z:
+        ps = json.loads(z.read("Metadata/project_settings.config"))
+    nd = (ps.get("nozzle_diameter") or ["0.4"])[0]
+    return f"{STUDIO_MODEL} {nd} nozzle"
 
 
 async def makerworld_files(app, info: dict) -> dict[int, str]:
@@ -1341,6 +1366,9 @@ async def queue_op(request: web.Request) -> web.Response:
                 bad = file_problem(pf, (it or {}).get("file")) if it else None
                 if bad:
                     why.append(bad)
+                if not why and needs_convert(it) and not any(can_take(b, it) for b in bridge_hosts()):
+                    why.append(f"it was made for the {it['mw'].get('converted_from') or 'another printer'} and needs a print "
+                               f"bridge {'.'.join(map(str, BRIDGE_CONVERT))} or newer to convert it")
                 if why:
                     raise web.HTTPConflict(text="Can't print: " + ", ".join(why) + ".")
                 item = await asyncio.to_thread(hist.queue.request_print, iid, by)
@@ -1371,21 +1399,28 @@ async def queue_op(request: web.Request) -> web.Response:
                 extra["mw"] = {k: info[k] for k in ("title", "instance_id", "profile", "prediction", "weight", "printer")
                                if k in info}
                 extra["filaments"] = info.get("filaments")
-                files, why = None, None
-                if info.get("printer") == PRINTER_MODEL and info.get("instance_id"):
+                files, why, convert = None, None, None
+                # 2.11.2: no profile for this printer on MakerWorld: one made for another printer,
+                # converted by the print bridge (what switching the printer in Studio does).
+                other = bool(info.get("printer")) and info["printer"] != PRINTER_MODEL                     and PRINTER_MODEL not in (info.get("for_printer") or [])
+                if (info.get("printer") == PRINTER_MODEL or other) and info.get("instance_id"):
                     try:
                         files = await makerworld_files(request.app, info)
+                        if other:
+                            convert = await asyncio.to_thread(convert_target, files[min(files)])
                     except PermissionError as err:
                         why = str(err)
-                    except (RuntimeError, ValueError, OSError, zipfile.BadZipFile) as err:
-                        why = f"the download failed ({str(err)[:120] or type(err).__name__})"
+                    except (RuntimeError, ValueError, KeyError, OSError, zipfile.BadZipFile) as err:
+                        why, files = f"the download failed ({str(err)[:120] or type(err).__name__})", None
                         log.warning("MakerWorld: profile %s: %s", info["instance_id"], why)
                 elif info.get("printer"):
-                    why = (f"this profile is made for the {info['printer']}; pick a {PRINTER_MODEL} profile on MakerWorld"
-                           if PRINTER_MODEL in (info.get("for_printer") or [])
-                           else f"MakerWorld has no {PRINTER_MODEL} profile of it (only {', '.join(info.get('for_printer') or [])})")
-                if info.get("default_printer") and files:
+                    why = f"this profile is made for the {info['printer']}; pick a {PRINTER_MODEL} profile on MakerWorld"
+                if info.get("default_printer") and files and not convert:
                     extra["mw"]["note"] = f"the default profile is for the {info['default_printer']}, so the most printed {PRINTER_MODEL} one was taken"
+                if convert:
+                    extra["mw"].update(convert_to=convert, converted_from=info["printer"],
+                                       note=f"made for the {info['printer']}: the print bridge converts it for the "
+                                            f"{PRINTER_MODEL} (Bambu Studio slices it again)")
                 if why:
                     extra["mw"]["no_file"] = why
                 if files:
@@ -1641,6 +1676,8 @@ def _bridge_seen(request: web.Request) -> str:
     b["claude"] = request.headers.get("X-Bridge-Claude", "1") != "0"
     # 1.6.5+: "0" when its Studio didn't show which printer it picked last time (a Mac). Older: yes.
     b["confirm"] = request.headers.get("X-Bridge-Confirm", "1") != "0"
+    # 1.6.6+: "1" when it can convert a project made for another printer (its Studio's presets are there).
+    b["convert"] = request.headers.get("X-Bridge-Convert") == "1"
     return host
 
 
@@ -1678,7 +1715,10 @@ async def bridge_next(request: web.Request) -> web.Response:
     hist, pf = request.app["history"], request.app["printfiles"]
     await expire_stale_prints(hist)
     usable = host in usable_bridges()
-    job = await asyncio.to_thread(hist.queue.claim, host) if may_claim(host) else None
+    nxt = next((i for i in hist.queue.items() if (i.get("print") or {}).get("state") == "requested"), None)
+    job = await asyncio.to_thread(hist.queue.claim, host) if nxt and may_claim(host, nxt) else None
+    if job and needs_convert(job):
+        job = {**job, "convert_to": job["mw"]["convert_to"]}     # the bridge converts its copy (1.6.6)
     if job:
         why = await print_blockers(request.app)
         bad = file_problem(pf, job.get("file"))

@@ -393,7 +393,7 @@
             text-align: right; padding: 2px 6px; border-radius: 7px; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .q .est:hover { background: var(--card3); }
   .q .est small { display: block; color: var(--muted); font-weight: 500; font-size: 11px; }
-  .q .est.hist { color: var(--muted); }
+  .q .est.derived { color: var(--muted); }   /* not .hist: that's the history panel's class (overflow, container) */
   .q .est.none { color: var(--dim); font-weight: 500; }
   .q .est-in { width: 86px; background: var(--bg); color: var(--text); border: 1px solid var(--green); border-radius: 7px;
                padding: 4px 7px; font: inherit; font-size: 12px; text-align: right; }
@@ -633,8 +633,10 @@
               whichever is free takes the print). It only works for a single-plate .3mf on Home Assistant's share,
               with the plate marked clear, the printer online and idle, and a print bridge online. Hover ▶ to see what's missing,
               and "Print bridge online" for each computer.</li>
-            <li>MakerWorld profiles made for another printer, and past prints without a .3mf on the share, have no ▶: start
-              them from Bambu Handy (it converts profiles for your printer in Bambu's cloud). The queue still recognises them when they start.</li>
+            <li>A MakerWorld design with no profile for your printer: the profile for another printer is downloaded and the
+              print bridge converts it, like switching the printer in Bambu Studio (the row says "made for the P1S…"). Bambu Studio
+              slices it again with the designer's settings. A profile Studio can't convert is refused with the reason.</li>
+            <li>Past prints without a .3mf on the share have no ▶: start them from Bambu Handy. The queue still recognises them when they start.</li>
             <li><b>⏵ Auto-start</b> (switch in the Up next header): when the printer is idle, the plate is marked clear
               (by hand or by the camera check) and the bridge is online, the <i>first</i> item starts by itself after a
               30 s countdown. Cancel it on the bar above the list or with the phone notification's Cancel. A cancelled

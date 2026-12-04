@@ -1457,6 +1457,7 @@ function renderQueue(v) {
                  ...(br.bridges || []).map(b => `${b.host}: ${b.usable ? (b.dry ? 'ready, Dry run (leaves prints to a live bridge)'
                      : b.confirm === false ? "ready, can't read Studio's printer (leaves prints to a bridge that can)" : 'ready') : b.online ? b.why : 'offline'}`
                      + `${b.claude === false ? ' · no Claude CLI (no notifications, no camera check)' : ''}`
+                     + `${b.online && b.convert === false ? " · can't convert other printers' profiles" : ''}`
                      + `${b.version ? ` · bridge ${b.version}` : ''}${b.studio ? ` · Studio ${b.studio}` : ''}`)].join('\n');
     renderAuto(v.autostart || {});
     const flight = queued.find(it => IN_FLIGHT.includes((it.print || {}).state));
@@ -1598,7 +1599,7 @@ function renderQueue(v) {
                     pr.message ? `Last print attempt: ${pr.message}` : null].filter(Boolean).join('\n');
 
         // Estimate: click to set or change it.
-        const est = el('button', 'est' + (it.est_s ? (['history', 'file', 'makerworld'].includes(it.est_src) ? ' hist' : '') : ' none'));
+        const est = el('button', 'est' + (it.est_s ? (['history', 'file', 'makerworld'].includes(it.est_src) ? ' derived' : '') : ' none'));
         est.type = 'button';
         if (it.est_s) {
             est.append(`≈ ${fmtDur(it.est_s)}`);

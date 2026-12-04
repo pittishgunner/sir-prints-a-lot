@@ -35,7 +35,10 @@ queue.json   {"items": [{"id": "q<ms>", "title", "note", "link", "by", "added", 
              designId is this item even under another name. "mw" = {title,
              instance_id, profile, prediction, weight, printer} read from MakerWorld;
              2.11: + plate, plates (one item per plate of a downloaded profile),
-             no_file (why a profile wasn't downloaded), note. "colors" (2.11) =
+             no_file (why a profile wasn't downloaded), note; 2.11.2: convert_to
+             (Studio printer preset, e.g. "Bambu Lab P2S 0.4 nozzle") and
+             converted_from (MakerWorld's printer) for a profile made for another
+             printer, converted by the print bridge 1.6.6+. "colors" (2.11) =
              {"<project filament id>": {slot, color, type, name}}: the AMS tray
              each filament prints from (server.py colored_job).
 events.json  {"seq": n, "events": [{"seq", "type", "item", "title", "session",

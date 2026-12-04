@@ -25,10 +25,11 @@ integration):
     -> {name, url}   url = a signed link on makerworld.bblmw.com, valid ~5 min
 
 (not a published API; checked 2026-12-04: 403 "Please log in" without the
-token, an unsliced Studio project with it). Only profiles made for this
-install's printer are downloaded: Studio refuses to send a P1S project to a
-P2S ("incompatible with the print file configuration"), and MakerWorld's
-converted variants for other printers have no file to download.
+token, an unsliced Studio project with it). Studio refuses to send a P1S
+project to a P2S ("incompatible with the print file configuration"), and
+MakerWorld's converted variants for other printers have no file to download:
+when a design has no profile for this printer, the one for another printer is
+downloaded and the print bridge converts it (2.11.2, bridge/convert_3mf.py).
 """
 
 import asyncio

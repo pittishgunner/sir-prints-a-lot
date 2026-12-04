@@ -63,7 +63,9 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
+import zipfile
 
+import convert_3mf
 import share_files
 
 IS_WIN = os.name == "nt"
@@ -74,7 +76,7 @@ if IS_WIN and os.path.isdir(VENV_SITE):  # autostart uses the base pythonw (no c
     import site
     site.addsitedir(VENV_SITE)
 
-VERSION = "1.6.5"
+VERSION = "1.6.6"
 CONFIG_FILE = os.path.join(HERE, "config.json")
 STATE_FILE = os.path.join(HERE, "state.json")
 LOG_FILE = os.path.join(HERE, "bridge.log")
@@ -226,6 +228,11 @@ class Bridge:
         exe = self.cfg.get("claude_exe") or ""
         return bool(exe) and (os.path.isfile(exe) or bool(shutil.which(exe)))
 
+    def can_convert(self) -> bool:
+        """1.6.6: Studio's system presets are here, so a project made for another printer can be
+        converted for this one (convert_3mf.py). The app gives such prints only to bridges that can."""
+        return os.path.isdir(os.path.join(convert_3mf.profiles_dir(self.cfg["studio_exe"]), "machine"))
+
     def share_ok(self) -> bool:
         root = self.cfg.get("share_root") or ""
         return bool(root) and os.path.isdir(root)
@@ -281,7 +288,8 @@ class Bridge:
                 "X-Bridge-Studio": self.studio_version, "X-Bridge-Share": "ok" if self.share_ok() else "missing",
                 "X-Bridge-Unable": self.unable(), "X-Bridge-Dry": "1" if self.dry_run else "0",
                 "X-Bridge-Claude": "1" if self.has_claude() else "0",
-                "X-Bridge-Confirm": "1" if self.printer_read else "0"}
+                "X-Bridge-Confirm": "1" if self.printer_read else "0",
+                "X-Bridge-Convert": "1" if self.can_convert() else "0"}
 
     def api(self, method, path, body=None, timeout=20):
         for attempt in (0, 1):
@@ -377,6 +385,13 @@ class Bridge:
                 # Only the name: the message shows on the page, folders can be private.
                 return self.report(item, "refused", f"Couldn't copy {rel.split('/')[-1] or '(no file)'} from HA's share "
                                                     f"on {self.host}: {type(err).__name__}")
+            if item.get("convert_to"):
+                # 1.6.6: made for another printer (a MakerWorld profile): what switching the printer in Studio does.
+                try:
+                    made_for = convert_3mf.convert(path, item["convert_to"], convert_3mf.profiles_dir(self.cfg["studio_exe"]))
+                except (OSError, ValueError, KeyError, zipfile.BadZipFile) as err:
+                    return self.report(item, "refused", f"Couldn't convert it for the {item['convert_to']} on {self.host}: {err}")
+                log.info("[%s] converted from the %s for the %s", item.get("title"), made_for, item["convert_to"])
             self.report(item, "opening", f"Opening it in Bambu Studio on {self.host}")
             res = self.studio("prepare", self.cfg["slice_timeout_s"] + 400, file=path,
                               on_step=lambda s: self.report(item, s, {"slicing": "Slicing", "ready": "Opening the send dialog"}.get(s, s)))

@@ -320,6 +320,30 @@ with tempfile.TemporaryDirectory() as tmp:
                                                                                       "printer": "Other", "send_enabled": True}}
         b.run_job({"id": "q4", "title": "cube", "file": "print_jobs/cube.3mf"})
         check(b.printer_read is True and b._headers()["X-Bridge-Confirm"] == "1", "read again: confirms again")
+        # 1.6.6: a project made for another printer is converted before Studio opens it.
+        real_conv, real_exe, conv = bridge.convert_3mf.convert, b.cfg["studio_exe"], []
+        b.cfg["studio_exe"] = os.path.join(tmp, "no-studio", "bambu-studio.exe")
+        check(b._headers()["X-Bridge-Convert"] == "0", "no Studio presets here: X-Bridge-Convert: 0")
+        os.makedirs(os.path.join(tmp, "no-studio", "resources", "profiles", "BBL", "machine"))
+        check(b._headers()["X-Bridge-Convert"] == "1", "Studio's presets here: X-Bridge-Convert: 1")
+        try:
+            bridge.convert_3mf.convert = lambda path, target, root: conv.append((os.path.isfile(path), target, root)) or "Bambu Lab P1S"
+            calls.clear()
+            b.run_job({"id": "q5", "title": "cube", "file": "print_jobs/cube.3mf", "convert_to": "Bambu Lab P2S 0.4 nozzle"})
+            check(conv and conv[0][:2] == (True, "Bambu Lab P2S 0.4 nozzle") and conv[0][2].endswith(os.path.join("profiles", "BBL"))
+                  and calls[-1][1] == "refused" and "Studio picked printer 'Other'" in calls[-1][2],
+                  f"its copy is converted with this Studio's presets, then opened -> {conv}, {calls[-1:]}")
+
+            def bad(path, target, root):
+                raise ValueError("Bambu Studio has no P2S preset of the filament 'Overture PLA'")
+            bridge.convert_3mf.convert = bad
+            calls.clear()
+            b.run_job({"id": "q6", "title": "cube", "file": "print_jobs/cube.3mf", "convert_to": "Bambu Lab P2S 0.4 nozzle"})
+            check(calls == [("report", "refused", "Couldn't convert it for the Bambu Lab P2S 0.4 nozzle on PC-1: "
+                                                   "Bambu Studio has no P2S preset of the filament 'Overture PLA'")],
+                  f"can't convert: refused, says why, Studio never opened -> {calls}")
+        finally:
+            bridge.convert_3mf.convert, b.cfg["studio_exe"] = real_conv, real_exe
         del b._token
         b.cfg["token_file"] = os.path.join(tmp, "config", "printer_share", "bridge_token.txt")
         b.token = None

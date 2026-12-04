@@ -107,6 +107,7 @@ as `frames/check_<time>_<empty|not>.jpg` (last 40).
 | `studio_job.ps1` | Windows Studio driver: `prepare` / `send` / `close` (JSON lines on stdout) |
 | `uia.ps1` | Windows UI Automation helpers; clicks are posted to the control, the mouse doesn't move |
 | `studio_mac.py` | macOS Studio driver (Accessibility, pyobjc): same actions and output, plus `probe` |
+| `convert_3mf.py` | 1.6.6: a project made for another printer (a MakerWorld profile for a P1S, say) converted for this one with this computer's Studio presets (`resources/profiles/BBL`; on a Mac `Contents/Resources/profiles/BBL`), as switching the printer in Studio does |
 | `share_files.py` | HA's share from this computer: its mount, share paths, copying a file there (also used by pshare) |
 | `install.ps1` | Windows: creates `.venv` (pystray, Pillow), sets autostart, starts it |
 | `install_mac.sh` | macOS: creates `.venv` (+ pyobjc), LaunchAgent, starts it |
