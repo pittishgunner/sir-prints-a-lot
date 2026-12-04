@@ -74,7 +74,7 @@ if IS_WIN and os.path.isdir(VENV_SITE):  # autostart uses the base pythonw (no c
     import site
     site.addsitedir(VENV_SITE)
 
-VERSION = "1.6.4"
+VERSION = "1.6.5"
 CONFIG_FILE = os.path.join(HERE, "config.json")
 STATE_FILE = os.path.join(HERE, "state.json")
 LOG_FILE = os.path.join(HERE, "bridge.log")
@@ -187,6 +187,10 @@ class Bridge:
         self.quit = st.get("quit", False)
         self.quit_at = st.get("quit_at", 0)
         self.events_seq = st.get("events_seq")
+        # 1.6.5: the last time Studio prepared a print here, could the driver read which printer
+        # it picked? A Mac's Studio doesn't show it to Accessibility (1.6.1), so a Mac starts at no.
+        # The app gives prints to a bridge that can confirm it first (X-Bridge-Confirm).
+        self.printer_read = st.get("printer_read", not IS_MAC)
         self.status_text = "Starting…"
         self.state = "starting"          # starting | idle | working | error | paused
         self.job_title = None
@@ -228,7 +232,8 @@ class Bridge:
 
     def save_state(self):
         save_json(STATE_FILE, {"dry_run": self.dry_run, "paused": self.paused, "quit": self.quit,
-                               "quit_at": self.quit_at, "events_seq": self.events_seq})
+                               "quit_at": self.quit_at, "events_seq": self.events_seq,
+                               "printer_read": self.printer_read})
 
     def set_status(self, state, text):
         self.state, self.status_text = state, text
@@ -260,8 +265,14 @@ class Bridge:
     # -------------------------------------------------------- HTTP
     def _token(self, fresh=False):
         if fresh or not self.token:
-            with open(self.cfg["token_file"], encoding="utf-8") as f:
-                self.token = f.read().strip()
+            try:
+                with open(self.cfg["token_file"], encoding="utf-8") as f:
+                    self.token = f.read().strip()
+            except FileNotFoundError:
+                # Usually HA's config share isn't mounted (any more): a Mac drops SMB mounts now and
+                # then, and Login Items only mount them again at the next login.
+                raise RuntimeError(f"No token at {self.cfg['token_file']}: is HA's config share mounted? "
+                                   "(Mac: Finder → Go → Connect to Server → smb://<ha_host>/config)") from None
         return self.token
 
     def _headers(self, fresh=False) -> dict:
@@ -269,7 +280,8 @@ class Bridge:
         return {"X-Bridge-Token": self._token(fresh=fresh), "X-Bridge-Host": platform.node(), "X-Bridge-Version": VERSION,
                 "X-Bridge-Studio": self.studio_version, "X-Bridge-Share": "ok" if self.share_ok() else "missing",
                 "X-Bridge-Unable": self.unable(), "X-Bridge-Dry": "1" if self.dry_run else "0",
-                "X-Bridge-Claude": "1" if self.has_claude() else "0"}
+                "X-Bridge-Claude": "1" if self.has_claude() else "0",
+                "X-Bridge-Confirm": "1" if self.printer_read else "0"}
 
     def api(self, method, path, body=None, timeout=20):
         for attempt in (0, 1):
@@ -375,6 +387,10 @@ class Bridge:
             details = {"time": d.get("time"), "grams": d.get("grams"), "printer": d.get("printer"),
                        "warnings": d.get("warnings") or [], "send_enabled": d.get("send_enabled")}
             summary = " · ".join(x for x in (d.get("time"), d.get("grams")) if x)
+            if self.printer_read != bool(d.get("printer")):
+                self.printer_read = bool(d.get("printer"))
+                self.save_state()
+                log.info("Studio's printer name %s here", "is readable" if self.printer_read else "can't be read")
             if not d.get("printer"):
                 # A Mac's Studio 02.09 doesn't show the printer name (or Send) to Accessibility.
                 return self.report(item, "refused", f"Couldn't read which printer Studio picked on {self.host}, "

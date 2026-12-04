@@ -373,6 +373,30 @@ async def http_tests():
     server.BRIDGES["OLD-PC"]["seen"] = time.time() - 1000
     r = await (await c.get("/api/bridge/next", headers=dry)).json()
     check(r["job"] and r["job"]["id"] == vase["id"], "the only bridge online takes it even in Dry run")
+    # 2.11.1 / bridge 1.6.5: a bridge whose Studio doesn't show the printer (a Mac) leaves prints to one that does.
+    def again():
+        hist.queue.report(vase["id"], "refused", "test")
+        hist.queue.write(lambda d: [i.pop("print", None) for i in d["items"] if i["id"] == vase["id"]])
+        hist.queue.request_print(vase["id"], "test")
+    again()
+    blind = {**B("MAC-1"), "X-Bridge-Dry": "0", "X-Bridge-Confirm": "0"}
+    await c.get("/api/bridge/status", headers=B("PC-1"))          # a bridge before 1.6.5 doesn't say: taken as yes
+    r = await (await c.get("/api/bridge/next", headers=blind)).json()
+    view = await (await c.get("/api/queue", headers=TOK)).json()
+    mac = next(x for x in view["bridge"]["bridges"] if x["host"] == "MAC-1")
+    pc = next(x for x in view["bridge"]["bridges"] if x["host"] == "PC-1")
+    check(r["job"] is None and r["usable"] is True and mac["confirm"] is False and pc["confirm"] is True,
+          "can't read the printer, a bridge that can is online: leaves it")
+    r = await (await c.get("/api/bridge/next", headers={**B("PC-1"), "X-Bridge-Confirm": "1"})).json()
+    check(r["job"] and r["job"]["id"] == vase["id"], "the bridge that can read it takes it")
+    again()
+    await c.get("/api/bridge/status", headers={**B("PC-1"), "X-Bridge-Dry": "1"})
+    r = await (await c.get("/api/bridge/next", headers=blind)).json()
+    check(r["job"] and r["job"]["id"] == vase["id"], "the other one is in Dry run: no bridge would send, the first takes it")
+    again()
+    server.BRIDGES["PC-1"]["seen"] = time.time() - 1000
+    r = await (await c.get("/api/bridge/next", headers=blind)).json()
+    check(r["job"] and r["job"]["id"] == vase["id"], "the only bridge online takes it even when it can't read the printer")
     (SHARE / "print_jobs" / "old.3mf").unlink()
     await server.refresh_print_files(app)
     view = await (await c.get("/api/queue", headers=TOK)).json()

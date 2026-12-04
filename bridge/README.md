@@ -166,7 +166,14 @@ icon). Differences:
   goes to `launchd.log`.
 - **Token**: mount Home Assistant's `config` share in Finder (Go → Connect to
   Server → `smb://<ha_host>/config`, add it to Login Items so it comes back after
-  a restart), or copy `bridge_token.txt` and set `token_file`.
+  a restart), or copy `bridge_token.txt` and set `token_file`. A Mac sometimes drops
+  SMB mounts on its own (no restart, Login Items don't bring them back until the next
+  login): the bridge then logs "No token at … is HA's config share mounted?" and the
+  page shows the share missing. Connect to both shares again in Finder.
+- **A Mac doesn't send prints yet**: Studio doesn't show the printer it picked to
+  Accessibility, so the bridge refuses every print. Since 1.6.5 it tells the app,
+  which gives prints to another bridge when one is online (the page's tooltip says
+  "can't read Studio's printer").
 - **▶ needs Accessibility**: allow the Python that `install_mac.sh` prints under
   System Settings → Privacy & Security → Accessibility. `studio_mac.py` starts
   its own Studio process (Studio's *single instance* preference must be off) and

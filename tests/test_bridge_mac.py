@@ -287,6 +287,9 @@ with tempfile.TemporaryDirectory() as tmp:
     b = bridge.Bridge.__new__(bridge.Bridge)
     b.cfg = {**bridge.DEFAULTS, "share_root": share, "heartbeat_s": 3600, "printer_name": "P"}
     b.host, b.dry_run, b.studio_version, b.job_title = "PC-1", True, "?", None
+    b.printer_read = True
+    saved_states = []
+    b.save_state = lambda: saved_states.append(b.printer_read)
     b.set_status = lambda *a: None
     b._studio_version = lambda: "?"
     calls, studio = [], []
@@ -310,6 +313,22 @@ with tempfile.TemporaryDirectory() as tmp:
         b.run_job({"id": "q3", "title": "cube", "file": "print_jobs/cube.3mf"})
         check(calls and calls[-1][1] == "refused" and "Couldn't read which printer" in calls[-1][2],
               f"Mac: printer name unreadable -> refused, says why -> {calls[-1:]}")
+        b._token = lambda fresh=False: "T"
+        check(b.printer_read is False and saved_states == [False] and b._headers()["X-Bridge-Confirm"] == "0",
+              "1.6.5: remembered, and the app is told it can't confirm the printer (X-Bridge-Confirm: 0)")
+        b.studio = lambda action, timeout, **kw: {"ok": True, "pid": None, "details": {"time": "1h", "grams": "2 g",
+                                                                                      "printer": "Other", "send_enabled": True}}
+        b.run_job({"id": "q4", "title": "cube", "file": "print_jobs/cube.3mf"})
+        check(b.printer_read is True and b._headers()["X-Bridge-Confirm"] == "1", "read again: confirms again")
+        del b._token
+        b.cfg["token_file"] = os.path.join(tmp, "config", "printer_share", "bridge_token.txt")
+        b.token = None
+        try:
+            b._token()
+            check(False, "missing token file: says the config share isn't mounted")
+        except RuntimeError as err:
+            check("config share mounted" in str(err), f"missing token file: says the config share isn't mounted -> {err}")
+        calls.clear()
         calls.clear()
         b.run_job({"id": "q2", "title": "gone", "file": "print_jobs/gone.3mf"})
         check(calls and calls[-1][1] == "refused" and "gone.3mf" in calls[-1][2] and share not in calls[-1][2],

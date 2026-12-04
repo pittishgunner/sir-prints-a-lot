@@ -992,19 +992,25 @@ def bridge_hosts(now: float | None = None) -> list[dict]:
         elif b.get("unable"):
             why = f"can't print right now: {b['unable']}"
         out.append({"host": host, "online": online, "usable": online and not why, "why": why, "dry": bool(b.get("dry")),
-                    "claude": b.get("claude", True),
+                    "claude": b.get("claude", True), "confirm": b.get("confirm", True),
                     "version": b.get("version"), "studio": b.get("studio"), "seen": round(b.get("seen", 0))})
     return out
 
 
+def _sends(b: dict) -> bool:
+    """Would press Send: not in Dry run, and its Studio shows the driver which printer it picked."""
+    return not b["dry"] and b["confirm"]
+
+
 def may_claim(host: str) -> bool:
-    """A usable bridge may take the next print; one in Dry run (it would only check,
-    never send) leaves it to a usable bridge that isn't, and takes it when it is the only one."""
+    """A usable bridge may take the next print. One that wouldn't send it (Dry run: it only
+    checks; or one that can't read the printer Studio picked, like a Mac, 2.11.1) leaves it to a
+    usable bridge that would, and takes it when no such bridge is online."""
     hosts = {b["host"]: b for b in bridge_hosts() if b["usable"]}
     me = hosts.get(host)
     if not me:
         return False
-    return not me["dry"] or not any(not b["dry"] for b in hosts.values())
+    return _sends(me) or not any(_sends(b) for b in hosts.values())
 
 
 def usable_bridges() -> list[str]:
@@ -1038,7 +1044,7 @@ def bridge_info() -> dict:
     auto = BRIDGE.get("plate_auto") or {}
     return {"online": bool(usable), "host": ", ".join(b["host"] for b in usable) or None,
             "problem": None if usable else no_bridge_reason(),
-            "bridges": [{k: b[k] for k in ("host", "online", "usable", "why", "dry", "claude", "version", "studio")} for b in hosts],
+            "bridges": [{k: b[k] for k in ("host", "online", "usable", "why", "dry", "claude", "confirm", "version", "studio")} for b in hosts],
             "version": usable[0]["version"] if usable else None, "studio": usable[0]["studio"] if usable else None,
             "plate_auto_at": round(auto["at"]) if auto.get("at") else None, "plate_auto_reason": auto.get("reason")}
 
@@ -1633,6 +1639,8 @@ def _bridge_seen(request: web.Request) -> str:
     b["dry"] = request.headers.get("X-Bridge-Dry") == "1"
     # 1.6.4+: the `claude` CLI is there (notifications, camera plate check). Older bridges don't say: taken as yes.
     b["claude"] = request.headers.get("X-Bridge-Claude", "1") != "0"
+    # 1.6.5+: "0" when its Studio didn't show which printer it picked last time (a Mac). Older: yes.
+    b["confirm"] = request.headers.get("X-Bridge-Confirm", "1") != "0"
     return host
 
 
