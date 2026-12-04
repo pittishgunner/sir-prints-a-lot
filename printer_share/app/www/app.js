@@ -344,6 +344,47 @@ function applyMe(me) {
     if (historyData) { if (editing) closeNote(false); renderHistory(); }
 }
 
+// Live countdown next to the %: ticks every second towards the end time
+// (the stable end-time helper, minute-precise), or from the printer's
+// remaining time when there is none. Paused: frozen at what is left.
+let cdTarget = null, cdPaused = null, cdHoursSeen = null, cdTimer = null;
+function setCountdown(s, end, hours) {
+    const running = ['running', 'prepare', 'init', 'slicing'].includes(s.print_status) && s.online === 'on';
+    cdPaused = s.print_status === 'pause' && hours !== null ? hours * 3600000 : null;
+    if (running && end) cdTarget = end.getTime();
+    else if (running && hours !== null) {
+        // No end helper: restart from the remaining time only when it changes.
+        if (hours !== cdHoursSeen || cdTarget === null) cdTarget = Date.now() + hours * 3600000;
+    } else cdTarget = null;
+    cdHoursSeen = hours;
+    tickCountdown();
+    if ((cdTarget !== null || cdPaused !== null) && !cdTimer) cdTimer = setInterval(tickCountdown, 1000);
+    else if (cdTarget === null && cdPaused === null && cdTimer) { clearInterval(cdTimer); cdTimer = null; }
+}
+function tickCountdown() {
+    const cd = $('cd');
+    const ms = cdPaused !== null ? cdPaused : cdTarget !== null ? cdTarget - Date.now() : null;
+    cd.hidden = ms === null;
+    if (ms === null) return;
+    const sec = Math.max(0, Math.round(ms / 1000));
+    const h = Math.floor(sec / 3600), m = Math.floor(sec / 60) % 60, ss = String(sec % 60).padStart(2, '0');
+    cd.className = 'cd' + (cdPaused !== null ? ' pause' : sec === 0 ? ' soon' : '');
+    // The end time is only minute-precise: at 0 the print is still finishing.
+    cd.textContent = sec === 0 && cdPaused === null ? 'any moment' : h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+    cd.title = cdPaused !== null ? 'Paused: time left when it resumes' : 'Time left (live, from the printer’s estimate)';
+    // Digits are tabular, so the width only changes with the number of characters.
+    const key = `${cd.className}|${cd.textContent.length}|${cd.parentElement.clientWidth}`;
+    if (key !== cdFitKey) { cdFitKey = key; fitCountdown(cd); }
+}
+// As large as the space between the % and the layers allows (max 96 px).
+let cdFitKey = '';
+function fitCountdown(cd) {
+    if (cd.classList.contains('soon')) { cd.style.fontSize = ''; return; }
+    cd.style.fontSize = '100px';
+    const room = cd.clientWidth, need = cd.scrollWidth;
+    cd.style.fontSize = room && need ? `${Math.max(18, Math.min(96, Math.floor(100 * room / need) - 1))}px` : '';
+}
+
 function render(s) {
     lastStatus = s;
     applyMe(s.me);
@@ -394,6 +435,7 @@ function render(s) {
     else if (s.print_status === 'finish' && start && end && end > start) leftEl.append('took ', el('b', '', duration((end - start) / 60000)));
     if (active && end) endsEl.append('Ends ', el('b', '', when(end)));
     else if (s.print_status === 'finish' && end) endsEl.append('Finished ', el('b', '', when(end)));
+    setCountdown(s, end, hours);
     renderSteps(s);
     renderPlate(s, active);
     renderWash(s.plate_wash, active);

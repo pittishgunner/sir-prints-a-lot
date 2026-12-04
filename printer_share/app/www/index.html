@@ -92,6 +92,14 @@
   .big { display: flex; align-items: baseline; justify-content: space-between; margin-top: 10px; }
   .big b { font-size: 34px; font-weight: 700; letter-spacing: -.02em; }
   .big span { color: var(--muted); font-size: 14px; }
+  /* Live countdown between the % and the layers: app.js sizes its font to
+     fill the free width (fitCountdown). */
+  .big { gap: 12px; }
+  .big #pct, .big #layers { flex: none; }
+  .big .cd { flex: 1 1 0; min-width: 0; overflow: hidden; text-align: center; color: var(--text); font-weight: 700;
+             line-height: 1; font-size: 34px; font-variant-numeric: tabular-nums; letter-spacing: -.02em; white-space: nowrap; }
+  .big .cd.pause { color: var(--warn); }
+  .big .cd.soon { color: var(--muted); font-size: 18px; font-weight: 600; }
   .bar { margin-top: 8px; height: 8px; background: var(--card3); border-radius: 999px; overflow: hidden; }
   .bar i { display: block; height: 100%; width: 0; background: var(--green); border-radius: 999px; transition: width .6s; }
   .meta { display: flex; justify-content: space-between; color: var(--muted); font-size: 14px; margin-top: 8px; gap: 8px; flex-wrap: wrap; }
@@ -527,7 +535,7 @@
             <div class="facts" id="facts"></div>
           </div>
         </div>
-        <div class="big"><b id="pct">0%</b><span id="layers"></span></div>
+        <div class="big"><b id="pct">0%</b><span class="cd" id="cd" hidden></span><span id="layers"></span></div>
         <div class="bar"><i id="bar"></i></div>
         <div class="times"><span id="started"></span><span id="left"></span><span id="ends"></span></div>
         <div class="steps" id="steps"></div>
