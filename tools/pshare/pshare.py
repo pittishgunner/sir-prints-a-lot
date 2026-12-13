@@ -35,7 +35,10 @@ Never presses print: printing stays the owner's decision (the API refuses).
   pshare.py spools [--all]                     spools (on-order ones only with --all), pending slots;
                                                left_g/pct = ledger (start - prints + corrections), ams_pct = AMS hint
   pshare.py spool load S6 A3 [--from ISO]      S6 went into A3 (default: when the app saw the change, else now);
-                                               EXT = the external spool (prints sent to it count to S6)
+                                               EXT = the external spool (prints sent to it count to S6).
+                                               "bambu" in the answer (spools without RFID): what to set on that tray
+                                               in Bambu: preset, hex, rgb (R, G, B for Bambu's colour picker), ok =
+                                               the tray already shows it
   pshare.py spool unload A3|EXT|S6 [--at ISO]  taken out, kept in storage
   pshare.py spool open S6 [--at ISO]           a sealed spool was opened (a load, its first print or
                                                --left below full do it too)

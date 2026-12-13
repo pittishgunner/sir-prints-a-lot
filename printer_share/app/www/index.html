@@ -210,6 +210,13 @@
   .spool .slot .sid { color: var(--dim); }
   .spool .pc.warn { color: var(--warn); font-weight: 600; }
   .spool .amsh { font-size: 10px; color: var(--dim); white-space: nowrap; }
+  /* 2.12.1: what to set on a tray in Bambu (spools without RFID), and the slot menu. */
+  .spool .slot.pick { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+  .swap.bset b { font-weight: 700; }
+  .swap.bset .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin: 0 4px 0 2px;
+                   box-shadow: 0 0 0 1px #fff4; }
+  .swap.bset .rgb { white-space: nowrap; }
+  .swap.smenu { background: var(--card3); }
   .htabs button { flex: none; border: 1px solid var(--line); background: var(--card2); color: var(--muted); border-radius: 9px;
                   padding: 4px 10px; font-size: 12px; cursor: pointer; white-space: nowrap; }
   .htabs button em { font-style: normal; color: var(--dim); margin-left: 5px; font-weight: 600; }
@@ -658,7 +665,7 @@
   </div>
 
   <div class="grid-mid">
-    <div class="card ams"><h3>AMS <em>% from RFID · ~%* estimated from print history</em></h3><div class="spools" id="spools"></div><div class="swaps" id="swaps" hidden></div><div class="amsfoot" id="amsfoot"></div></div>
+    <div class="card ams"><h3>AMS <em>% from RFID · ~%* estimated from print history</em></h3><div class="spools" id="spools"></div><div class="swaps" id="swaps" hidden></div><div class="swaps" id="slotmenu" hidden></div><div class="swaps" id="bambuset" hidden></div><div class="amsfoot" id="amsfoot"></div></div>
     <div class="card"><h3>Job</h3><div id="jobrows"></div></div>
     <div class="card"><h3>Printer</h3><div id="prows"></div></div>
   </div>

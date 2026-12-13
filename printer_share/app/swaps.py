@@ -30,7 +30,17 @@ log = logging.getLogger("printer_share.swaps")
 SETTLE = 90          # seconds a change must last before it is pushed to the phone
 TICK = 30            # seconds between checks
 NOZZLE_KEY = "nozzle_ask"
+BAMBU_KEY = "bambu_pushes"   # kv: slot -> {key, push} of the "set this tray in Bambu" pushes (2.12.1)
+BAMBU_RECENT = 2 * 3600      # only loads this recent get that push (not old ones after an update)
 STATE_RANK = {"open": 0, "sealed": 1, "on_order": 2}
+
+
+def bambu_text(slot: str, info: dict) -> str:
+    """'A4 · S6 (Professional Lab PLA Pastel Green): pick Generic PLA, colour R 140 G 196 B 63 (#8CC43F).'"""
+    b = info.get("bambu") or {}
+    col = f", colour R {b['rgb'][0]} G {b['rgb'][1]} B {b['rgb'][2]} (#{b['hex']})" if b.get("rgb") else ""
+    return (f"{slot} · {info.get('id')} ({info.get('product') or '?'}): pick {b.get('preset') or 'its filament'}{col}"
+            f" on that {'external spool' if slot == 'Ext' else 'tray'}.")
 
 
 class Swaps:
@@ -48,6 +58,7 @@ class Swaps:
         self.listening = False
         self.tasks: list[asyncio.Task] = []
         self.lock = asyncio.Lock()
+        self.bambu_bad: dict[str, float] = {}     # "S6|<load from>" -> when its tray was first seen unset
 
     def start(self):
         self.tasks = [asyncio.create_task(self._loop())]
@@ -200,10 +211,45 @@ class Swaps:
                 cleared.append(c["id"])
         await asyncio.to_thread(self.hist.spools.mark_push, [int(i[1:]) for i in sent if i.startswith("c")], "sent")
         await asyncio.to_thread(self.hist.spools.mark_push, cleared, "cleared")
+        await self._bambu_pushes(now)
         ask = await asyncio.to_thread(self.hist.db.kv_get, NOZZLE_KEY)
         if ask and ("nz" in sent or (ask.get("done") and ask.get("push") == "sent" and await self._clear("nz"))):
             ask["push"] = "sent" if "nz" in sent else "cleared"
             await asyncio.to_thread(self.hist.db.kv_set, NOZZLE_KEY, ask)
+
+    async def _bambu_pushes(self, now: float):
+        """2.12.1: a spool without RFID a person put in a slot (a "which spool?"
+        answered, the page's slot menu, pshare) whose tray still doesn't show its
+        filament and colour after SETTLE seconds: one push saying what to set in
+        Bambu, R, G, B included (Bambu's colour picker takes those). Removed from
+        the phone once the tray is set, or the spool leaves the slot."""
+        loaded = self.hist.spools.loaded()
+        state = await asyncio.to_thread(self.hist.db.kv_get, BAMBU_KEY) or {}
+        changed, bad = False, {}
+        for slot, info in (self.hist.slot_info.get("slots") or {}).items():
+            b, ld = info.get("bambu"), loaded.get(slot)
+            if not b or not ld or b.get("ok") is not False or ld.get("by") in ("guess", "rfid"):
+                continue
+            key = f"{info['id']}|{ld['from']}"
+            bad[key] = self.bambu_bad.get(key, now)
+            st = state.get(slot) or {}
+            if (st.get("key") != key and now - bad[key] >= SETTLE and now - stores._ts(ld["from"]) <= BAMBU_RECENT
+                    and await self._notify({"title": f"🧵 {slot}: set it in Bambu", "message": bambu_text(slot, info),
+                                            "data": {"tag": f"pshare_bambu_{slot}", "group": "printer_share_swaps",
+                                                     **({"url": self.public_url} if self.public_url else {})}})):
+                log.info("Pushed the Bambu settings of %s in %s", info["id"], slot)
+                state[slot] = {"key": key, "push": "sent"}
+                changed = True
+        self.bambu_bad = bad
+        for slot, st in list(state.items()):
+            info = (self.hist.slot_info.get("slots") or {}).get(slot) or {}
+            ld = loaded.get(slot)
+            still = ld and f"{info.get('id')}|{ld['from']}" == st.get("key") and (info.get("bambu") or {}).get("ok") is False
+            if st.get("push") == "sent" and not still and await self._clear(f"bambu_{slot}"):
+                state[slot] = {**st, "push": "cleared"}
+                changed = True
+        if changed:
+            await asyncio.to_thread(self.hist.db.kv_set, BAMBU_KEY, state)
 
     async def _notify(self, payload: dict) -> bool:
         try:

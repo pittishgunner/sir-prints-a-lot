@@ -80,6 +80,33 @@ def slot_of(tray) -> str | None:
     return "Ext" if tray in EXT_TRAYS else None
 
 
+try:
+    # Bambu filament id -> the preset name Bambu shows (tools/filament_presets.py, from Studio's profiles).
+    PRESETS: dict[str, str] = json.loads((Path(__file__).with_name("filament_presets.json"))
+                                         .read_text(encoding="utf-8")).get("presets") or {}
+except (OSError, ValueError):
+    PRESETS = {}
+
+
+def tray_hint(want: dict | None, tray: dict | None, recognised=None) -> dict | None:
+    """What to set on the AMS tray (or external spool) of a spool without RFID, in
+    Bambu (printer screen, Handy, Studio): the preset and its colour as hex and
+    R, G, B (Bambu's colour picker takes R, G, B). want = PriceTable.tray_settings.
+    ok = the tray already shows them (None: the tray couldn't be read); recognised(tray)
+    -> bool, when given, decides instead (any of the product's match rules counts)."""
+    if not want:
+        return None
+    fid, col = want.get("filament_id"), want.get("color")
+    if tray is None:
+        ok = None
+    elif recognised is not None:
+        ok = bool(recognised(tray))
+    else:
+        ok = (not fid or str(tray.get("filament_id") or "").upper() == fid) and (not col or tray.get("color") == col)
+    return {"filament_id": fid, "preset": PRESETS.get(fid or "") or fid, "hex": col,
+            "rgb": [int(col[i:i + 2], 16) for i in (0, 2, 4)] if col else None, "ok": ok}
+
+
 def material_word(value) -> str | None:
     """First word of a material ("TPU 90A" -> TPU, "PLA-CF" -> PLA), to compare a print's
     filament type with a spool's product."""
@@ -499,9 +526,17 @@ class History:
                     log.info("Spools: %s", line)
                 r["state"], r["opened"] = "open", r["opened"] or r["first_used"][:10]
         self.last_rows = rows
+        by_slot = {t["slot"]: t for t in trays or [] if not t.get("empty")}
+        slots = {}
+        for r in rows:
+            if r["slot"]:
+                slots[r["slot"]] = {k: r[k] for k in ("id", "product", "pct", "left_g", "ams_pct", "ams_gap", "guessed")}
+                if not r["rfid"]:      # the AMS reads an RFID spool's settings itself
+                    # "set" = the app's own matching takes the tray for this product (what observe() uses)
+                    slots[r["slot"]]["bambu"] = tray_hint(self.prices.tray_settings(r["product"]), by_slot.get(r["slot"]),
+                                                          lambda t, prod=r["product"]: self._product_of(t) == prod)
         self.slot_info = {
-            "slots": {r["slot"]: {k: r[k] for k in ("id", "product", "pct", "left_g", "ams_pct", "ams_gap", "guessed")}
-                      for r in rows if r["slot"]},
+            "slots": slots,
             "pending": {k: {"since": v.get("since"), "product": v.get("product"), "guesses": v.get("guesses") or []}
                         for k, v in self.spools.pending().items()},
         }

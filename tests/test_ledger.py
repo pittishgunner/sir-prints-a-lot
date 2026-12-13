@@ -71,6 +71,9 @@ class Prices:
     def refresh(self):
         pass
 
+    def tray_settings(self, product):
+        return None
+
     def price(self, fid, typ, color, day):
         if (typ or "").upper().startswith("TPU"):
             # The printer's own setting for the external spool: #161616, not the table's colour (live data, 13.12).

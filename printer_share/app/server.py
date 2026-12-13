@@ -27,7 +27,9 @@ What a logged-in user can reach:
   /api/projects     projects (2.4: plates that belong together) with their prints and queue items
   POST /api/project put a past print in a project / take it out, star or rename a project
                     (a queue item's project: /api/queue add/edit "project" = a name)
-  POST /api/spool   set a spool's grams left (a correction in its ledger, history.py)
+  POST /api/spool   set a spool's grams left (a correction in its ledger, history.py), or
+                    {op: load|unload, spool, slot} from the AMS card's slot menu (2.12.1)
+  GET  /api/spool   spools a slot can be given (spools.manage)
   POST /api/grams   set the grams a past print really used (overrides planned x progress)
   POST /api/swap    answer a swap question {id, answer} (spools.manage; swaps.py). The open
                     questions are in /api/status as "swaps" for people who may answer them
@@ -330,6 +332,7 @@ ROUTE_PERMS = {
     ("POST", "/api/run"): "history.manage",
     ("POST", "/api/grams"): "history.manage",
     ("POST", "/api/spool"): "spools.manage",
+    ("GET", "/api/spool"): "spools.manage",
     ("POST", "/api/swap"): "spools.manage",
     ("POST", "/api/plate"): "print",
     ("POST", "/api/plate/wash"): "print",
@@ -815,6 +818,10 @@ async def admin_spools_post(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text=str(err))
     await hist.refresh_spools()
     asyncio.create_task(hist.publish(force=True))
+    if body.get("op") == "load" and out.get("spool"):
+        # What to set on that tray in Bambu (spools without RFID), for pshare to print.
+        loaded = next((s for s, x in hist.spools.loaded().items() if x["spool"] == out["spool"]), None)
+        out["bambu"] = (hist.slot_info["slots"].get(loaded) or {}).get("bambu") if loaded else None
     return web.json_response(out)
 
 
@@ -907,6 +914,8 @@ async def spool_left(request: web.Request, body: dict | None = None) -> web.Resp
     if body is None:
         body = await json_body(request)
     hist = request.app["history"]
+    if body.get("op") in ("load", "unload"):
+        return await spool_slot(request, body)
     try:
         out = await asyncio.to_thread(hist.set_spool_left, body.get("spool"), body.get("left"), who(request),
                                       str(body.get("note") or "")[:255])
@@ -918,6 +927,43 @@ async def spool_left(request: web.Request, body: dict | None = None) -> web.Resp
     await hist.refresh_spools()
     asyncio.create_task(hist.publish(force=True))
     return web.json_response(out)
+
+
+async def spool_slot(request: web.Request, body: dict) -> web.Response:
+    """The page's slot menu (2.12.1): {"op": "load", "spool": "S6", "slot": "A4"} (a person
+    says which spool is in a slot; answers that slot's open swap questions) or
+    {"op": "unload", "slot": "A4"} (taken out, in storage). Returns the slot's
+    tray settings for Bambu ("bambu", spools without RFID)."""
+    hist = request.app["history"]
+    op = {"op": body["op"], "slot": str(body.get("slot") or "")[:4]}
+    if body["op"] == "load":
+        op["spool"] = str(body.get("spool") or "")[:8]
+    try:
+        out = await asyncio.to_thread(hist.spools.op, op, who(request)[:20])
+    except KeyError as err:
+        raise web.HTTPNotFound(text=str(err).strip("'"))
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    await audit(request, f"spool {body['op']}", "; ".join(out.get("lines") or []))
+    await hist.refresh_spools()
+    asyncio.create_task(hist.publish(force=True))
+    slot = op["slot"].upper().replace("EXT", "Ext")
+    return web.json_response({**out, "bambu": (hist.slot_info["slots"].get(slot) or {}).get("bambu")})
+
+
+async def spool_choices(request: web.Request) -> web.Response:
+    """Spools a slot can be given from the page (spools.manage): not used up,
+    not loaded in another slot. Opened ones first, then sealed, then on order."""
+    hist = request.app["history"]
+    loaded = {x["spool"]: slot for slot, x in hist.spools.loaded().items()}
+    left = {r["id"]: r.get("left_g") for r in hist.last_rows or []}
+    rank = {"open": 0, "sealed": 1, "on_order": 2}
+    out = [{"id": s["id"], "product": s.get("product"), "state": s.get("state"), "left_g": left.get(s["id"]),
+            "slot": loaded.get(s["id"])}
+           for s in hist.spools.spools() if s.get("state") != "empty"]
+    out.sort(key=lambda s: (s["slot"] is None, rank.get(s["state"], 3), s["product"] or "",
+                            int(s["id"][1:]) if s["id"][1:].isdigit() else 0))
+    return web.json_response({"spools": out}, headers={"Cache-Control": "no-store"})
 
 
 async def print_grams(request: web.Request) -> web.Response:
@@ -2310,6 +2356,7 @@ def main():
     app.router.add_post("/api/fav", fav)
     app.router.add_get("/api/projects", projects_get)
     app.router.add_post("/api/project", project_op)
+    app.router.add_get("/api/spool", spool_choices)
     app.router.add_post("/api/spool", spool_left)
     app.router.add_post("/api/swap", swap_answer)
     app.router.add_get("/api/admin/swaps", swaps_get)

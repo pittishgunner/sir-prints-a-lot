@@ -224,6 +224,16 @@ function renderAms(s) {
             slotEl.append(el('span', 'sid', ` · ${info.id}`));
             slotEl.title = `Spool ${info.id}${info.product ? ': ' + info.product : ''}${info.guessed ? ' (guessed from the tray settings)' : ''}`;
         }
+        if (info && info.bambu) {
+            const b = info.bambu;
+            slotEl.title += `\nIn Bambu: ${b.preset || '?'}${b.rgb ? `, colour R ${b.rgb[0]} G ${b.rgb[1]} B ${b.rgb[2]} (#${b.hex})` : ''}`
+                + (b.ok ? ' (set)' : '');
+        }
+        if (!t.empty && can('spools.manage')) {
+            slotEl.classList.add('pick');
+            slotEl.title = (slotEl.title ? slotEl.title + '\n' : '') + 'Click: say which spool is in this slot';
+            slotEl.onclick = () => openSlotMenu(label, info);
+        }
         sp.append(slotEl, nm, pcEl);
         if (hint) {
             const h = el('div', 'amsh', hint);
@@ -233,12 +243,122 @@ function renderAms(s) {
         }
         box.appendChild(sp);
     }
+    renderBambu((s.spools || {}).slots);
     const foot = $('amsfoot');
     foot.replaceChildren();
     const idx = num(s.ams_humidity_index), hum = num(s.ams_humidity), at = num(s.ams_temp);
     if (idx !== null) foot.appendChild(el('span', '', `Humidity ${idx}/5${hum !== null ? ` · ${Math.round(hum)}%` : ''}`));
     else if (hum !== null) foot.appendChild(el('span', '', `Humidity ${Math.round(hum)}%`));
     if (at !== null) foot.appendChild(el('span', '', `${at.toFixed(1)}°C`));
+}
+
+// 2.12.1: a spool without RFID only counts as itself while its tray shows its
+// filament and colour, which someone sets in Bambu (printer screen, Handy or
+// Studio). Bambu's colour picker takes R, G, B, so both are shown.
+let bambuKey = null;
+function renderBambu(slots) {
+    const box = $('bambuset');
+    const list = can('spools.manage') ? Object.entries(slots || {}).filter(([, i]) => i.bambu && i.bambu.ok === false) : [];
+    const key = JSON.stringify(list);
+    if (key === bambuKey) return;
+    bambuKey = key;
+    box.replaceChildren();
+    box.hidden = !list.length;
+    for (const [slot, i] of list) {
+        const b = i.bambu;
+        const w = el('div', 'swap bset');
+        const q = el('div', 'swq');
+        q.append(`${slot} · ${i.id}: set this ${slot === 'Ext' ? 'external spool' : 'tray'} in Bambu (printer, Handy or Studio) to `);
+        q.appendChild(el('b', '', b.preset || 'its filament'));
+        if (b.rgb) {
+            q.append(', colour');
+            const sw = el('span', 'sw');
+            sw.style.background = `#${b.hex}`;
+            q.appendChild(sw);
+            q.appendChild(el('b', 'rgb', `R ${b.rgb[0]} · G ${b.rgb[1]} · B ${b.rgb[2]}`));
+            q.append(` (#${b.hex})`);
+        }
+        q.append(`, so its prints keep counting to ${i.id}.`);
+        w.appendChild(q);
+        box.appendChild(w);
+    }
+}
+
+// Slot menu (2.12.1, spools.manage): click a slot's label to say which spool
+// went in, or that it came out. Kept outside the AMS grid, which the poll rebuilds.
+let slotMenuFor = null;
+function closeSlotMenu() {
+    slotMenuFor = null;
+    const box = $('slotmenu');
+    box.replaceChildren();
+    box.hidden = true;
+}
+
+async function openSlotMenu(slot, info) {
+    if (slotMenuFor === slot) { closeSlotMenu(); return; }
+    slotMenuFor = slot;
+    const box = $('slotmenu');
+    box.replaceChildren(el('div', 'swap smenu', 'Loading the spools…'));
+    box.hidden = false;
+    let list;
+    try {
+        const r = await fetch('api/spool', {cache: 'no-store'});
+        if (!r.ok) throw new Error(await r.text());
+        list = (await r.json()).spools || [];
+    } catch (e) {
+        if (slotMenuFor === slot) box.replaceChildren(el('div', 'swap smenu', `Could not load the spools: ${String(e.message || e).slice(0, 120)}`));
+        return;
+    }
+    if (slotMenuFor !== slot) return;
+    const here = info && info.id;
+    const w = el('div', 'swap smenu');
+    w.appendChild(el('div', 'swq', here ? `${slot} holds ${here}. Another spool went in?` : `${slot}: which spool went in?`));
+    const row = el('div', 'swa');
+    const sel = el('select');
+    sel.appendChild(new Option('Pick the spool…', ''));
+    for (const sp of list) {
+        if (sp.id === here) continue;
+        const where = sp.slot ? ` (now in ${sp.slot})` : sp.state === 'open' ? '' : ` (${String(sp.state).replace('_', ' ')})`;
+        sel.appendChild(new Option(`${sp.id} ${sp.product || '?'}${where}`, sp.id));
+    }
+    sel.onchange = () => {
+        if (!sel.value) return;
+        if (confirm(`${slot}: ${sel.options[sel.selectedIndex].text}. Save?`)) slotOp({op: 'load', spool: sel.value, slot}, row);
+        else sel.value = '';
+    };
+    row.appendChild(sel);
+    if (here) {
+        const out = el('button', 'btn ghost', `${here} came out`);
+        out.title = 'Taken out and back in storage (not used up)';
+        out.onclick = () => { if (confirm(`${here} came out of ${slot} and is back in storage?`)) slotOp({op: 'unload', slot}, row); };
+        row.appendChild(out);
+    }
+    const c = el('button', 'btn ghost', 'Close');
+    c.onclick = closeSlotMenu;
+    row.appendChild(c);
+    w.appendChild(row);
+    box.replaceChildren(w);
+}
+
+async function slotOp(body, row) {
+    const ctl = row.querySelectorAll('button, select');
+    ctl.forEach(x => { x.disabled = true; });
+    try {
+        const r = await fetch('api/spool', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+        if (!r.ok) {
+            alert(`Not saved: ${(await r.text()).slice(0, 200)}`);
+            ctl.forEach(x => { x.disabled = false; });
+            return;
+        }
+    } catch (e) {
+        alert('Not saved (no connection).');
+        ctl.forEach(x => { x.disabled = false; });
+        return;
+    }
+    closeSlotMenu();
+    bambuKey = null;
+    swapKey = null;
+    poll();
 }
 
 // Swap questions (2.3): spool/nozzle changes the app made on its own, for

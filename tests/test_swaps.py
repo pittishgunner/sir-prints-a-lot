@@ -189,6 +189,7 @@ class FakeHist:
         self.db = DB
         self.last_rows = [{"id": "S3", "left_g": 412.4}]
         self.nozzle_info = {}
+        self.slot_info = {"slots": {}, "pending": {}}
 
     async def refresh_spools(self, trays=None):
         return []

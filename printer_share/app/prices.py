@@ -150,6 +150,21 @@ class PriceTable:
             return False
         return True
 
+    def tray_settings(self, product_name: str | None) -> dict | None:
+        """What an AMS tray holding this product (a spool without RFID) should be
+        set to so the app recognises it: {filament_id, color} from its current
+        match rule (one without an end date, the latest), else the product's own
+        filament_id / colour. None when the table doesn't know the product."""
+        p = next((x for x in self.products if x["name"] == product_name), None)
+        if p is None:
+            return None
+        rules = sorted((r for r in p["rules"] if not r["to"]), key=lambda r: r["from"] or "", reverse=True)
+        r = rules[0] if rules else {}
+        fid, col = r.get("fid") or p["fid"], r.get("color") or p["color"]
+        if not fid and not col:
+            return None
+        return {"filament_id": fid, "color": col}
+
     def price(self, filament_id=None, material=None, color=None, day: str | None = None) -> dict:
         """Price per kg for one slot: {price, match, product, color}."""
         fid = (filament_id or "").strip().upper() or None
