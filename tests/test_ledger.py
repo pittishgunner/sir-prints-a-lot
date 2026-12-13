@@ -59,17 +59,24 @@ import history as H  # noqa: E402
 
 RED = "Bambu Lab PLA Matte Scarlet Red"
 NAVY = "Bambu Lab PLA Matte Dark Blue"
+TPU = "Bambu Lab TPU 90A Black"
 
 
 class Prices:
     """Stand-in for prices.PriceTable: every filament is RED at 100/kg, GFA01 navy colour -> NAVY."""
     products = [{"name": RED, "short": "Matte Red", "material": "PLA", "color": "DE4343", "price": 100.0},
-                {"name": NAVY, "short": "Matte Navy", "material": "PLA", "color": "042F56", "price": 100.0}]
+                {"name": NAVY, "short": "Matte Navy", "material": "PLA", "color": "042F56", "price": 100.0},
+                {"name": TPU, "short": "TPU 90A Black", "material": "TPU", "color": "161616", "price": 140.0}]
 
     def refresh(self):
         pass
 
     def price(self, fid, typ, color, day):
+        if (typ or "").upper().startswith("TPU"):
+            # The printer's own setting for the external spool: #161616, not the table's colour (live data, 13.12).
+            if (color or "").upper().startswith("161616"):
+                return {"product": None, "color": "161616", "price": 140.0, "match": "similar"}
+            return {"product": TPU, "color": color, "price": 140.0, "match": "exact"}
         name = NAVY if (color or "").upper().startswith("042F56") else RED
         return {"product": name, "color": color, "price": 100.0, "match": "exact"}
 
@@ -183,6 +190,66 @@ h.spools.observe([navy, {"slot": "A2", "empty": True}, moved, {"slot": "A4", "em
 r = by_id("S1", [moved])
 check(r["slot"] == "A3" and r["left_g"] == left1, f"a known tag moved to A3 keeps its own ledger ({r['left_g']} g)")
 
+print("== external spool (2.11.3)")
+check(H.slot_of(255) == "Ext" and H.slot_of(254) == "Ext" and H.slot_of(0) == "A1" and H.slot_of(None) is None,
+      "tray 255/254 = Ext, 0 = A1, none = no slot")
+# Today's case: a sealed TPU spool on the external spool, its prints corrected by hand before the app knew Ext.
+sid = h.spools.op({"op": "add", "product": TPU, "state": "sealed"})["spool"]
+tpu = lambda g, day, typ="TPU": {"id": f"c{day}{g}", "start": f"2026-12-{day}T12:00:00+00:00", "result": "finish",  # noqa: E731
+                                 "slots": [{"tray": 255, "filament_id": "GFU03", "type": typ, "color": "161616", "grams": g}]}
+h.raw += [tpu(2.98, "02"), tpu(16.64, "02"), tpu(11.06, "13")]
+h.ledger.correct(sid, -31.0, 969.0, "claude", "hand count of the 3 external prints")   # what 2.11.2 allowed
+check(by_id(sid)["used_g"] == 0 and by_id(sid)["left_g"] == 969, "before the load: Ext prints counted nowhere, only the hand correction")
+check(next(x for x in h.entries() if x["id"] == "c1311.06")["filaments"][0]["name"] == "TPU #161616", "unlinked: named by type + colour")
+out = h.spools.op({"op": "load", "spool": sid, "slot": "ext", "from": "2026-12-02T08:00:00Z"})
+sp = next(x for x in h.spools.spools() if x["id"] == sid)
+check(sp["state"] == "open" and sp["opened"] == "2026-12-02", f"loading EXT opens the sealed spool on the load's day ({sp['state']}, {sp['opened']})")
+r = by_id(sid)
+check(r["slot"] == "Ext" and r["prints"] == 3 and abs(r["used_g"] - 30.68) < 0.05, f"the 3 external prints count to it ({r['used_g']} g)")
+e = next(x for x in h.entries() if x["id"] == "c1311.06")
+check(e["filaments"][0]["spool"] == sid and e["filaments"][0]["name"] == TPU, "an Ext print's filament names the spool and its product")
+h.set_spool_left(sid, 969.32, "claude", "undo the hand count")
+r = by_id(sid)
+check(r["left_g"] == 969 and abs(r["corrected_g"]) < 0.01, f"one counter-correction: counted once ({r['left_g']} g, corrections {r['corrected_g']} g)")
+h.raw.append(tpu(40.0, "14", typ="PLA"))
+check(next(x for x in h.entries() if x["id"] == "c1440.0")["filaments"][0].get("spool") is None,
+      "a PLA print on the external spool is not charged to the TPU spool loaded there")
+h.raw.append({**tpu(5.0, "15"), "slots": [{"tray": 255, "filament_id": None, "type": None, "color": None, "grams": 5.0}]})
+check(next(x for x in h.entries() if x["id"] == "c155.0")["filaments"][0].get("spool") == sid, "unknown material: counted to the Ext spool")
+h.raw = [x for x in h.raw if not x["id"].startswith(("c02", "c13", "c14", "c15"))]
+h.spools.op({"op": "unload", "slot": "EXT", "at": "2026-12-16T00:00:00Z"})
+check(by_id(sid)["slot"] is None and by_id(sid)["state"] == "open", "unload EXT: in storage, still open")
+
+print("== sealed -> open")
+s2 = h.spools.op({"op": "add", "product": TPU, "state": "sealed"})["spool"]
+out = h.spools.op({"op": "open", "spool": s2, "at": "2026-12-10T09:00:00+01:00"})
+sp = next(x for x in h.spools.spools() if x["id"] == s2)
+check(sp["state"] == "open" and sp["opened"] == "2026-12-10" and out["lines"], f"spool open: state open, opened that day ({sp})")
+out = h.spools.op({"op": "open", "spool": s2})
+check(not out["lines"] and next(x for x in h.spools.spools() if x["id"] == s2)["opened"] == "2026-12-10", "opening twice changes nothing")
+s3 = h.spools.op({"op": "add", "product": TPU, "state": "sealed"})["spool"]
+h.set_spool_left(s3, 1000, "claude")
+check(next(x for x in h.spools.spools() if x["id"] == s3)["state"] == "sealed", "--left at full weight keeps it sealed")
+h.set_spool_left(s3, 900, "claude")
+check(next(x for x in h.spools.spools() if x["id"] == s3)["state"] == "open", "--left below full weight opens it")
+s4 = h.spools.op({"op": "add", "product": TPU, "state": "sealed"})["spool"]
+h.spools.op({"op": "load", "spool": s4, "slot": "Ext", "from": "2026-12-20T08:00:00Z"})
+h.spools.op({"op": "set", "spool": s4, "state": "sealed", "opened": ""})          # e.g. set back by mistake
+h.raw.append(tpu(8.0, "21"))
+h.last_rows = None
+h.slot_info = {}
+h._log_readings = lambda trays: None
+asyncio.run(h.refresh_spools([]))
+sp = next(x for x in h.spools.spools() if x["id"] == s4)
+check(sp["state"] == "open" and sp["opened"] == "2026-12-21", f"a sealed spool with a print is opened by its first print ({sp['state']}, {sp['opened']})")
+h.raw = [x for x in h.raw if not x["id"].startswith("c21")]
+h.spools.op({"op": "unload", "slot": "Ext", "at": "2026-12-22T00:00:00Z"})
+try:
+    h.spools.op({"op": "open", "spool": "S99"})
+    check(False, "open: unknown spool refused")
+except KeyError:
+    check(True, "open: unknown spool refused")
+
 
 # ---------------------------------------------------------------- HTTP
 print("== server.py routes")
@@ -255,6 +322,9 @@ async def http_tests():
         await c.close()
 
 
+check(server.external_only("TPU") and server.external_only("TPU 90A") and server.external_only("tpe")
+      and not server.external_only("TPU-AMS") and not server.external_only("PLA") and not server.external_only(None),
+      "▶ refuses TPU / TPE, not TPU for AMS or PLA")
 asyncio.run(http_tests())
 print(f"\n{len(FAILS)} failure(s)" + (": " + "; ".join(FAILS) if FAILS else ""))
 sys.exit(1 if FAILS else 0)

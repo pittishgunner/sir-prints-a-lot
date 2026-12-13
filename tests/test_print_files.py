@@ -217,6 +217,18 @@ async def current_status(app):
 
 server.current_status = current_status
 
+print("== ▶ and TPU (2.11.3): the external spool")
+_tpu = SHARE / "print_jobs" / "tpu_pad.3mf"
+with zipfile.ZipFile(_tpu, "w") as z:
+    z.writestr("Metadata/plate_1.png", png(77))
+    z.writestr("Metadata/slice_info.config", SLICE.replace('type="PETG"', 'type="TPU"'))
+pft = PF.PrintFiles(DB, SHARE, ("print_jobs", "printer_files"))
+pft.scan()
+why = server.file_problem(pft, "print_jobs/tpu_pad.3mf")
+check(bool(why) and "TPU" in why and "external spool" in why, f"a TPU file is refused with the reason: {why}")
+check(server.file_problem(pft, "print_jobs/cube.3mf") is None, "a PETG file still prints")
+_tpu.unlink()
+
 
 async def http_tests():
     for it in list(q.items()):

@@ -1068,6 +1068,8 @@ class Spools(JsonFile):
                                          pending change's time for that slot, else now)
           unload  {slot | spool, at?}    taken out (stays "open" = in storage)
           empty   {spool, at?}           used up
+          open    {spool, at?}           a sealed (or on order) spool was opened (also done by
+                                         a load, its first print, or grams left below full)
           set     {spool, product?, kg?, shop?, bought?, state?, rfid?, note?, opened?, emptied?}
                   (grams left: History.set_spool_left, a correction in the ledger)
           add     {product, kg?, shop?, bought?, state?, note?}  -> new id
@@ -1119,7 +1121,8 @@ class Spools(JsonFile):
                 data["loads"].append({"spool": sp["id"], "slot": slot, "from": at, "to": nxt[0] if nxt else None, "by": by})
                 if sp["state"] in ("on_order", "sealed"):
                     sp["state"] = "open"
-                sp.setdefault("opened", at[:10])
+                if not sp.get("opened"):
+                    sp["opened"] = at[:10]
                 data["pending"].pop(slot, None)
                 lines.append(f"{sp['id']} ({sp.get('product')}) in {slot} from {at}")
                 out["spool"] = sp["id"]
@@ -1227,6 +1230,17 @@ class Spools(JsonFile):
                 close_where(lambda x: x["spool"] == sp["id"], at, "used up")
                 sp["state"], sp["emptied"] = "empty", at[:10]
                 lines.append(f"{sp['id']} used up")
+            elif op == "open":
+                sp = spool()
+                if sp["state"] == "empty":
+                    raise ValueError(f"{sp['id']} is marked empty")
+                at = when("at") or now_iso()
+                if sp["state"] in ("on_order", "sealed"):
+                    lines.append(f"{sp['id']} opened ({sp['state'].replace('_', ' ')} until {at[:10]})")
+                    sp["state"] = "open"
+                if not sp.get("opened"):
+                    sp["opened"] = at[:10]
+                out["spool"] = sp["id"]
             elif op == "set":
                 sp = spool()
                 for k, limit in self.EDITABLE.items():
@@ -1271,7 +1285,7 @@ class Spools(JsonFile):
                     raise KeyError(f"nothing pending for {slot}")
                 lines.append(f"pending {slot} dismissed")
             else:
-                raise ValueError("op must be load, unload, empty, set, add, dismiss or answer")
+                raise ValueError("op must be load, unload, empty, open, set, add, dismiss or answer")
             _settle(data, now_iso(), self.CHECK_KEEP)
         self.write(mutate)
         for line in lines:

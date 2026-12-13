@@ -88,6 +88,9 @@ function stock(r) {
         }
         const row = E('div', 'fd-spool');
         row.dataset.product = s.name;
+        const ids = (r.spools || []).filter(x => x.product === s.name && x.state !== 'empty').map(x => x.id);
+        row.dataset.ids = ids.join(' ');
+        row.dataset.q = [s.name, s.material, ...s.loaded.map(l => l.slot), ...ids].join(' ').toLowerCase();
         const here = s.here_kg * 1000;
         const pct = here ? Math.max(0, Math.min(100, 100 * s.left_g / here)) : 0;
         const coming = !s.here_kg;
@@ -96,7 +99,7 @@ function stock(r) {
         if (s.brand && s.brand !== 'Bambu Lab') { nm.title = s.name; }
         for (const l of s.loaded) {
             const has = l.pct !== null && l.pct !== undefined;
-            const b = E('span', 'fd-badge', l.slot + (has ? ` · ${l.pct}%` : ''));
+            const b = E('span', 'fd-badge', l.slot + (l.spool ? ` · ${l.spool}` : '') + (has ? ` · ${l.pct}%` : ''));
             b.title = `${l.spool ? `Spool ${l.spool}, l` : 'L'}oaded in ${l.slot}${l.active ? ', printing from it now' : ''}` +
                 (has ? ` · ${l.pct}% (${grams(l.left_g)}) left by the print history` : '') +
                 (l.ams_gap ? ` · the AMS says ${l.ams_pct}%` : '') +
@@ -403,8 +406,14 @@ function showTab(k, user) {
 function goTo(k, selector) {
     if (!loadedAt) { pendingGo = [k, selector]; return; }
     showTab(k, false);
-    const el = panes[tab].querySelector(selector);
+    let el = panes[tab].querySelector(selector);
     if (!el) return;
+    if (el.hidden && tab === 'filament') {
+        FILTER.q = ''; FILTER.state = '';
+        const bar = panes.filament.querySelector('.fd-filter');
+        if (bar) bar.replaceWith(filterBar());
+        applyFilter();
+    }
     for (let d = el.closest('details'); d; d = d.parentElement && d.parentElement.closest('details')) d.open = true;
     el.scrollIntoView({block: 'center', behavior: 'smooth'});
     el.classList.remove('fd-hit');
@@ -462,7 +471,8 @@ async function load() {
             const list = cards.filter(Boolean);
             panes[k].replaceChildren(...(list.length ? list : [E('div', 'fd-empty', empty)]));
         };
-        fill('filament', [stock(r), spoolsCard(r), share(used)], 'No filament recorded yet.');
+        fill('filament', [(r.spools || []).length ? filterBar() : null, stock(r), spoolsCard(r), share(used)], 'No filament recorded yet.');
+        applyFilter();
         fill('costs', [overview(r, used), dailyChart(used), spending(r), priceList(r), topPrints(entries), records(entries), weekdays(entries),
                        E('div', 'fd-note', 'Grams come from Bambu Cloud (planned per slot); failed prints count by how far they got, unless the grams were set by hand. '
                            + 'Energy is what the printer\'s smart plug measured during each print.')], 'No costs yet.');
@@ -531,7 +541,7 @@ async function setLeft(s) {
 }
 
 const SPOOL_GROUPS = [
-    ['loaded', 'In the AMS'], ['open', 'Opened, in storage'], ['sealed', 'Sealed'], ['empty', 'Used up'], ['on_order', 'On order'],
+    ['loaded', 'Loaded (AMS / external spool)'], ['open', 'Opened, in storage'], ['sealed', 'Sealed'], ['empty', 'Used up'], ['on_order', 'On order'],
 ];
 
 function spoolLeft(s) {
@@ -585,8 +595,11 @@ function spoolsCard(r) {
 function spoolRow(s) {
     const row = E('div', 'fd-spool' + (s.state === 'empty' ? ' coming' : ''));
     row.dataset.spool = s.id;
+    row.dataset.ids = s.id;
+    row.dataset.state = s.slot ? 'loaded' : s.state;
+    row.dataset.q = [s.id, s.product, s.slot, s.state.replace('_', ' '), s.shop, s.note, s.rfid ? 'rfid' : ''].filter(Boolean).join(' ').toLowerCase();
     const nm = E('div', 'nm');
-    nm.append(E('small', 'fd-sid', s.id + ' '), short(s.product));
+    nm.append(E('span', 'fd-sid', s.id), short(s.product));
     const ref = LINKS.spool[s.id];
     if (ref) nm.appendChild(jump(ref.order, `Bought in ${ref.order} (${ref.shop}, ${day(ref.placed)}): show the order line`, 'orders', lineSel(ref)));
     if (s.slot) {
@@ -628,6 +641,73 @@ function spoolRow(s) {
                  s.rfid ? 'RFID tag known' : 'no RFID tag', ...where].filter(Boolean).join('\n');
     row.append(dot(s.color, true), nm, rt, sub);
     return row;
+}
+
+// Search / filter of the Filament tab: words match a spool's id, product, slot, state, shop or note
+// (and a stock row's product, material, slots and spool ids); "S25" or "25" finds spool S25 itself.
+// The chips narrow the spools to one state. Kept across reloads of the drawer.
+const FILTER = {q: '', state: ''};
+const FILTER_STATES = [['', 'All'], ['loaded', 'Loaded'], ['open', 'Opened'], ['sealed', 'Sealed'], ['on_order', 'On order'], ['empty', 'Used up']];
+
+function filterBar() {
+    const bar = E('div', 'fd-filter');
+    const inp = E('input');
+    Object.assign(inp, {type: 'search', placeholder: 'Find a spool: S25, TPU, black, A3, sealed…', value: FILTER.q});
+    inp.setAttribute('aria-label', 'Find a spool or filament');
+    inp.addEventListener('input', () => { FILTER.q = inp.value; applyFilter(); });
+    const chips = E('div', 'fd-chips');
+    for (const [k, label] of FILTER_STATES) {
+        const b = E('button', 'fd-chip' + (FILTER.state === k ? ' on' : ''), label);
+        b.type = 'button';
+        b.dataset.state = k;
+        b.addEventListener('click', () => {
+            FILTER.state = k;
+            chips.querySelectorAll('.fd-chip').forEach(c => c.classList.toggle('on', c.dataset.state === k));
+            applyFilter();
+        });
+        chips.appendChild(b);
+    }
+    bar.append(inp, chips, E('div', 'fd-note fd-count'));
+    return bar;
+}
+
+function rowMatches(row, words) {
+    const ids = (row.dataset.ids || '').toLowerCase().split(' ').filter(Boolean);
+    return words.every(w => {
+        const id = w.match(/^s?0*(\d+)$/);
+        if (id) return ids.includes('s' + id[1]);
+        return row.dataset.q.includes(w);
+    });
+}
+
+function applyFilter() {
+    const pane = panes.filament;
+    if (!pane) return;
+    const words = FILTER.q.toLowerCase().split(/\s+/).filter(Boolean);
+    const active = !!(words.length || FILTER.state);
+    let spools = 0, shown = 0;
+    for (const row of pane.querySelectorAll('.fd-spool[data-q]')) {
+        const isSpool = !!row.dataset.state;
+        let ok = rowMatches(row, words);
+        if (FILTER.state) ok = ok && (!isSpool || row.dataset.state === FILTER.state);
+        row.hidden = !ok;
+        if (isSpool) { spools++; if (ok) shown++; }
+    }
+    // Group headers without a visible row go too; on-order spools unfold when one matches.
+    for (const h of pane.querySelectorAll('.fd-mat')) {
+        let any = false, seen = false;
+        for (let n = h.nextElementSibling; n && !n.classList.contains('fd-mat'); n = n.nextElementSibling) {
+            const rows = n.matches('.fd-spool[data-q]') ? [n] : [...n.querySelectorAll('.fd-spool[data-q]')];
+            if (rows.length) seen = true;
+            if (rows.some(x => !x.hidden)) any = true;
+        }
+        h.hidden = active && seen && !any;
+    }
+    for (const d of pane.querySelectorAll('details.fd-onorder')) {
+        if (active) d.open = [...d.querySelectorAll('.fd-spool')].some(x => !x.hidden);
+    }
+    const count = pane.querySelector('.fd-count');
+    if (count) count.textContent = active ? `${shown} of ${spools} spool${spools === 1 ? '' : 's'}` : '';
 }
 
 // ---------------------------------------------------------------- nozzles (2.2)

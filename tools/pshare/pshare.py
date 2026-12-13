@@ -34,8 +34,11 @@ Never presses print: printing stays the owner's decision (the API refuses).
 
   pshare.py spools [--all]                     spools (on-order ones only with --all), pending slots;
                                                left_g/pct = ledger (start - prints + corrections), ams_pct = AMS hint
-  pshare.py spool load S6 A3 [--from ISO]      S6 went into A3 (default: when the app saw the change, else now)
-  pshare.py spool unload A3|S6 [--at ISO]      taken out, kept in storage
+  pshare.py spool load S6 A3 [--from ISO]      S6 went into A3 (default: when the app saw the change, else now);
+                                               EXT = the external spool (prints sent to it count to S6)
+  pshare.py spool unload A3|EXT|S6 [--at ISO]  taken out, kept in storage
+  pshare.py spool open S6 [--at ISO]           a sealed spool was opened (a load, its first print or
+                                               --left below full do it too)
   pshare.py spool empty S6 [--at ISO]          used up
   pshare.py spool set S6 key=value ...         product, kg, shop, bought, state, rfid, note, opened, emptied
   pshare.py spool set S2 --left 510 [--note T] grams left (e.g. weighed): a correction entry in S2's ledger
@@ -197,7 +200,7 @@ def main(argv=None):
     p = sub.add_parser("project"); p.add_argument("op", choices=["assign", "star", "rename"])
     p.add_argument("id"); p.add_argument("value")
     p = sub.add_parser("spools"); p.add_argument("--all", action="store_true")
-    p = sub.add_parser("spool"); p.add_argument("op", choices=["load", "unload", "empty", "set", "add", "dismiss"])
+    p = sub.add_parser("spool"); p.add_argument("op", choices=["load", "unload", "empty", "open", "set", "add", "dismiss"])
     p.add_argument("args", nargs="*"); p.add_argument("--from", dest="from_"); p.add_argument("--at")
     p.add_argument("--left", type=float); p.add_argument("--note")
     sub.add_parser("nozzles")
@@ -276,13 +279,19 @@ def main(argv=None):
         body = {"op": a.op}
         if a.op == "load":
             if len(x) != 2:
-                sys.exit("usage: spool load S6 A3 [--from ISO]")
+                sys.exit("usage: spool load S6 A3|EXT [--from ISO]")
             body.update(spool=x[0], slot=x[1])
             if a.from_:
                 body["from"] = a.from_
+        elif a.op == "open":
+            if len(x) != 1:
+                sys.exit("usage: spool open S6 [--at ISO]  (a sealed spool was opened)")
+            body["spool"] = x[0]
+            if a.at:
+                body["at"] = a.at
         elif a.op in ("unload", "empty"):
             if len(x) != 1:
-                sys.exit(f"usage: spool {a.op} A3|S6 [--at ISO]")
+                sys.exit(f"usage: spool {a.op} A3|EXT|S6 [--at ISO]")
             body["spool" if x[0].upper().startswith("S") else "slot"] = x[0]
             if a.at:
                 body["at"] = a.at

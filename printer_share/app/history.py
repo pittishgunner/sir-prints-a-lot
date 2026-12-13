@@ -70,6 +70,23 @@ ENERGY_INTERVAL = 10 * 60
 ENERGY_BATCH = 10
 SPOOL_INTERVAL = 60         # seconds between AMS spool checks
 AMS_GAP = 10                # % points between the ledger and the AMS reading that the page points out
+EXT_TRAYS = (254, 255)      # a print's "tray" for the external spool (Bambu Cloud: 255 on a P2S, 254 on older printers)
+
+
+def slot_of(tray) -> str | None:
+    """The app's slot of a print filament's tray: AMS trays 0-3 = A1-A4, the external spool = Ext."""
+    if isinstance(tray, int) and 0 <= tray <= 3:
+        return f"A{tray + 1}"
+    return "Ext" if tray in EXT_TRAYS else None
+
+
+def material_word(value) -> str | None:
+    """First word of a material ("TPU 90A" -> TPU, "PLA-CF" -> PLA), to compare a print's
+    filament type with a spool's product."""
+    m = re.match(r"[A-Za-z]+", str(value or "").strip())
+    return m.group(0).upper() if m else None
+
+
 # HA's nozzle_size sweeps 0.2-0.8 when Bambu Studio talks to the printer and
 # once sat on 0.8 for 43 min: only a difference lasting this long is shown.
 NOZZLE_STEADY = 2 * 3600
@@ -292,8 +309,7 @@ class History:
                          1 if e.get("fav") else 0, 1 if e.get("deleted") else 0, e.get("note"), e.get("makerworld"),
                          (e.get("nozzle") or {}).get("id")))
             for n, f in enumerate(e.get("filaments") or []):
-                tray = f.get("tray")
-                fil.append((e["id"], n, f"A{tray + 1}" if isinstance(tray, int) and 0 <= tray <= 3 else None,
+                fil.append((e["id"], n, slot_of(f.get("tray")),
                             f.get("spool"), f.get("name"), (f.get("color") or "").lstrip("#")[:8] or None,
                             f.get("grams"), f.get("cost"), f.get("match")))
         digest = hash(json.dumps([rows, fil], default=str))
@@ -473,6 +489,15 @@ class History:
                 log.info("Spools: %s", line)
             await asyncio.to_thread(self._log_readings, ams)
         rows = self.spool_rows(self.entries(), trays)
+        # A sealed (or still on order) spool the history already charges prints to was opened
+        # by its first print: the external spool has no tray change that would have said so.
+        for r in rows:
+            if r["state"] in ("sealed", "on_order") and r["prints"] and r["first_used"]:
+                res = await asyncio.to_thread(self.spools.op, {"op": "open", "spool": r["id"], "at": r["first_used"]},
+                                              "first print")
+                for line in res["lines"]:
+                    log.info("Spools: %s", line)
+                r["state"], r["opened"] = "open", r["opened"] or r["first_used"][:10]
         self.last_rows = rows
         self.slot_info = {
             "slots": {r["slot"]: {k: r[k] for k in ("id", "product", "pct", "left_g", "ams_pct", "ams_gap", "guessed")}
@@ -483,13 +508,30 @@ class History:
         return rows
 
     def _attribute(self, fil: list[dict], start: str | None):
-        """Which spool each slot of a print came from (AMS tray 0-3 = A1-A4)."""
+        """Which spool each slot of a print came from (AMS tray 0-3 = A1-A4, the
+        external spool = Ext). Nothing follows the external spool by itself (no
+        RFID, no tray change the app could see), so a load there that was
+        forgotten could swallow other prints: an Ext print only goes to the Ext
+        spool when their materials agree (or one of them is unknown)."""
+        prods = {p["name"]: p for p in self.prices.products}
+        spools = None
         for f in fil:
-            tray = f.get("tray")
-            if isinstance(tray, int) and 0 <= tray <= 3:
-                sid = self.spools.spool_at(f"A{tray + 1}", start)
-                if sid:
-                    f["spool"] = sid
+            slot = slot_of(f.get("tray"))
+            sid = self.spools.spool_at(slot, start) if slot else None
+            if not sid:
+                continue
+            if spools is None:
+                spools = {sp["id"]: prods.get(sp.get("product")) for sp in self.spools.spools()}
+            p = spools.get(sid) or {}
+            if slot == "Ext":
+                want, have = material_word(f.get("type")), material_word(p.get("material"))
+                if want and have and want != have:
+                    continue
+            f["spool"] = sid
+            if f.get("match") != "exact" and p.get("name"):
+                # The tray's colour or id missed the price table (the printer's own setting for the
+                # external spool, say): the spool says which product it was. The price stays.
+                f["name"], f["color"] = p["name"], f"#{p['color']}" if p.get("color") else f.get("color")
 
     def spool_rows(self, entries: list[dict], trays: list[dict] | None = None) -> list[dict]:
         """Every spool with what it has left, from its ledger: start weight
@@ -564,6 +606,8 @@ class History:
             raise ValueError(f"left must be between 0 and {round(row['kg'] * 1200)} g")
         delta = left - row["ledger_g"]
         c = self.ledger.correct(sid, delta, left, by, note)
+        if row["state"] == "sealed" and left < row["kg"] * 1000 - 0.5:
+            self.spools.op({"op": "open", "spool": sid}, by)      # filament gone: no longer sealed
         log.info("Spool %s set to %g g left by %s (ledger was %g g, correction %+g g)", sid, left, by, row["ledger_g"], delta)
         return {"ok": True, "spool": sid, "was_g": row["ledger_g"], "left_g": round(left, 1), "correction": c}
 
@@ -1195,6 +1239,7 @@ class History:
                 "match": p["match"],
                 "tray": s.get("tray"),
                 "filament_id": s.get("filament_id"),
+                "type": s.get("type"),
             })
         return out
 

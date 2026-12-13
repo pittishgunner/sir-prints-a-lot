@@ -1086,7 +1086,18 @@ def file_problem(pf, path: str | None) -> str | None:
     info = pf.info(path)
     if info and (info.get("plates") or 1) > 1:
         return f"the file has {info['plates']} plates and the bridge prints single-plate files only"
+    soft = sorted({f["type"] for f in (info or {}).get("filaments") or [] if external_only(f.get("type"))})
+    if soft:
+        return (f"it prints with {' + '.join(soft)}, which the AMS can't feed: the bridge's send dialog would put it on "
+                f"an AMS tray, so print it from Bambu Studio (or Handy) on the external spool")
     return None
+
+
+def external_only(material) -> bool:
+    """A filament that goes on the external spool, never through the AMS: TPU / TPE
+    (soft ones jam it; Bambu's "TPU for AMS" is the exception)."""
+    m = str(material or "").upper()
+    return bool(re.match(r"(TPU|TPE)\b", m)) and "AMS" not in m
 
 
 def queue_payload(app) -> dict:
