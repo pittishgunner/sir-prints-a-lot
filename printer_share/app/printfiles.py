@@ -3,10 +3,11 @@
 Every .3mf that can be printed from the page lives under /share: first the
 print folder (option `print_folder`, default "print_jobs"; Claude sessions
 publish queued files there with pshare), then the downloads folder files.py
-offers ("printer_files", mirrored from a PC). The app writes only two folders
-of the print folder itself (2.11): makerworld/<profile> (downloaded MakerWorld
-profiles, one file per plate) and .colors (an item's copy with the colours
-picked on the page, made when a bridge takes the print).
+offers ("printer_files", mirrored from a PC). The app writes only three folders
+of the print folder itself: makerworld/<profile> (2.11: downloaded MakerWorld
+profiles, one file per plate), .colors (an item's copy with the colours picked
+on the page, made when a bridge takes the print) and uploads/<id> (2.13: files
+sent from the page, uploads.py; never matched by name).
 A file is named by its path relative to /share with forward slashes
 ("print_jobs/cube.3mf"): the same name for every print bridge, which maps it to
 its own mount of the share (\\\\<ha>\\share on Windows, /Volumes/share on a Mac),
@@ -128,8 +129,11 @@ def read_previews(path) -> tuple[bytes | None, bytes | None]:
 
 
 class PrintFiles:
-    def __init__(self, db, root: Path | str = "/share", folders=("print_jobs", "printer_files")):
+    def __init__(self, db, root: Path | str = "/share", folders=("print_jobs", "printer_files"), by_path_only=()):
+        """by_path_only: folders whose files are only used by the queue item that names them,
+        never found by a print's name (files sent from the page, 2.13, uploads.py)."""
         self.db = db
+        self.by_path_only = tuple(f.strip("/") + "/" for f in by_path_only)
         self.root = Path(root)
         self.folders = [f.strip("/\\") for f in folders if f and f.strip("/\\")]
         self.files: list[dict] = []
@@ -195,7 +199,7 @@ class PrintFiles:
         self.by_path: dict[str, dict] = {}
         for f in self.files:
             self.by_path[f["path"]] = f
-            if f["key"] and f["key"] not in self.by_key:
+            if f["key"] and f["key"] not in self.by_key and not f["path"].startswith(self.by_path_only):
                 self.by_key[f["key"]] = f
 
     def match(self, title: str) -> dict | None:

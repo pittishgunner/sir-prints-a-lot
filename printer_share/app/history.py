@@ -1681,7 +1681,7 @@ class History:
         times = eta.chain(q["queued"], now, m, self.tz, busy=busy, end=end,
                           plate_clear=lv.get("plate") == "on",
                           # auto-start sends only an item with a .3mf on the PC (server.autostart_blockers)
-                          autostart=lv.get("autostart") == "on" and bool(q["queued"] and q["queued"][0].get("file")),
+                          autostart=lv.get("autostart") == "on" and bool(q["queued"] and q["queued"][0].get("file") and not q["queued"][0].get("held")),
                           last_end=parse_time(newest.get("end")) if newest and newest.get("result") == "finish" else None)
         for item, (b2b, real) in zip(q["queued"], times):
             item["eta"], item["eta_real"] = eta.iso(b2b), eta.iso(real)

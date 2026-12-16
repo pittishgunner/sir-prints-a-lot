@@ -267,5 +267,10 @@ your printer: the profile for another printer is downloaded and the print bridge
 (1.6.6+) converts its copy with its own Bambu Studio's presets, as switching the
 printer in Studio does (2.11.2); a profile Studio can't convert is refused with
 the reason. Colours picked on the page are
-written to a copy in `<print_folder>/.colors/` when a bridge takes the print. The
-app writes nothing else on the share.
+written to a copy in `<print_folder>/.colors/` when a bridge takes the print.
+
+**Files sent from the page (2.13)**: people with the permission "Send .3mf files to
+the queue" (Account → the person; admins have it) can add a Bambu Studio project in
+Up next. It is stored in `<print_folder>/uploads/<id>/`, without any G-code that was
+inside, and prints only after someone who may start prints presses OK on its row.
+Removed a day after no queue item uses it. The app writes nothing else on the share.

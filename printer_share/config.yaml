@@ -1,5 +1,5 @@
 name: Sir prints-a-lot
-version: "2.12.1"
+version: "2.13.0"
 slug: printer_share
 description: >-
   The 3D printer's camera, status, history and queue for family and friends
@@ -28,7 +28,7 @@ map:
     read_only: false
   # Print files (2.10: /share/<print_folder>, published by pshare) and downloads
   # mirrored from a PC (/share/printer_files). Written only in
-  # <print_folder>/makerworld and <print_folder>/.colors (2.11).
+  # <print_folder>/makerworld, <print_folder>/.colors (2.11) and <print_folder>/uploads (2.13).
   - type: share
     read_only: false
 ports:

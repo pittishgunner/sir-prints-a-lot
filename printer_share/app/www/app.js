@@ -460,6 +460,7 @@ function applyMe(me) {
         a.title = `${me.name} (${me.role_label}): your account${can('users.manage') ? ', users and activity' : ' and devices'}`;
     }
     $('qadd').style.display = can('queue.edit') ? '' : 'none';
+    $('qfilebtn').hidden = !can('queue.upload');
     if (lastQueue) renderQueue();
     if (historyData) { if (editing) closeNote(false); renderHistory(); }
 }
@@ -1442,6 +1443,7 @@ function printBlockers(it, v) {
                                 : 'no file attached (Claude sessions add the .3mf)');
     else if (it.file_state === 'legacy') why.push('its file is still on one computer (a print bridge 1.6 there copies it to the share)');
     else if (it.file_state === 'missing') why.push('its file is not on the share any more');
+    else if (it.held) why.push('the file was sent from outside and waits for an OK first');
     else if ((it.fileinfo || {}).plates > 1) why.push(`the file has ${it.fileinfo.plates} plates and the bridge prints single-plate files only`);
     if (!(v.bridge || {}).online) why.push((v.bridge || {}).problem || 'no print bridge is online');
     if (lastStatus.online !== 'on') why.push('the printer is offline');
@@ -1449,6 +1451,26 @@ function printBlockers(it, v) {
     if (lastStatus.plate_clear !== 'on') why.push("the plate isn't marked clear");
     if ((v.queued || []).some(x => IN_FLIGHT.includes((x.print || {}).state))) why.push('another print is being sent');
     return why;
+}
+
+// A file sent from the page (2.13): what doesn't fit this printer as it is now. Only hints;
+// empty doesn't mean checked.
+function uploadWarnings(it) {
+    const up = it.upload, w = [];
+    if (!up) return w;
+    const nz = ((lastStatus || {}).nozzle_info || {}).installed;
+    if (nz && up.nozzle && Math.abs(up.nozzle - nz.size) > .01) w.push(`made for a ${up.nozzle} mm nozzle, the printer has ${nz.size} mm`);
+    if (nz && up.flow && nz.flow && up.flow !== nz.flow)
+        w.push(`made for a ${up.flow === 'high_flow' ? 'high flow' : 'standard'} nozzle, the printer has a ${nz.flow === 'high_flow' ? 'high flow' : 'standard'} one`);
+    const trays = amsTrays();
+    if (trays.length) {
+        const have = new Set(trays.map(x => (x.t.type || '').toUpperCase()));
+        const fils = (it.filaments && it.filaments.length ? it.filaments : (it.fileinfo || {}).filaments) || [];
+        const miss = [...new Set(fils.map(f => (f.type || '').toUpperCase()).filter(t => t && !have.has(t)))];
+        if (miss.length) w.push(`no ${miss.join(' or ')} in the AMS`);
+    }
+    if ((up.gcode || []).length) w.push(`changes G-code settings (${up.gcode.join(', ').replace(/_/g, ' ')})`);
+    return w;
 }
 
 // Studio's top view shows the whole plate, so one small part is a dot: crop it to the
@@ -1645,6 +1667,11 @@ function renderQueue(v) {
                           pr.at ? dayClock(toDate(pr.at)) : null].filter(Boolean).join('\n');
             l1.appendChild(chip);
         }
+        if (it.held) {
+            const chip = el('span', 'chip pause pst', 'Waits for OK');
+            chip.title = `Sent by ${it.by}. It prints only after someone who may start prints says OK.`;
+            l1.appendChild(chip);
+        }
         tx.appendChild(l1);
 
         // Filament, cost, profile: from the past run, else from the sliced file.
@@ -1678,6 +1705,8 @@ function renderQueue(v) {
         if (facts.length) tx.appendChild(l2);
 
         if (it.note) tx.appendChild(el('div', 'l3', it.note));
+        const upWarn = isPrinting ? [] : uploadWarnings(it);
+        if (upWarn.length) { r.classList.add('upw'); tx.appendChild(el('div', 'l3 upwarn', `⚠ ${upWarn.join(' · ')}`)); }
 
         // Where it comes from: the past run, the file, the link, who added it.
         const l4 = el('div', 'l4');
@@ -1748,7 +1777,21 @@ function renderQueue(v) {
         };
         if (!isPrinting && can('print')) {
             const pr2 = it.print || {};
-            if (['requested', 'claimed'].includes(pr2.state)) {
+            if (it.held) {
+                const ob = el('button', 'okbtn', 'OK'); ob.type = 'button';
+                ob.title = 'Let this file print (▶ and auto-start)';
+                ob.addEventListener('click', async () => {
+                    const up = it.upload || {};
+                    const facts = [`Sent by ${it.by}: ${it.file_name}`, up.bed ? `Plate: ${up.bed}` : null,
+                                   ...upWarn.map(x => `⚠ ${x}`)].filter(Boolean).join('\n');
+                    const auto = ((lastQueue || {}).autostart || {}).on;
+                    if (!confirm(`Let "${it.title}" print?\n\n${facts}\n\nOnly approve files from people you trust. `
+                        + (auto ? 'Auto-start is ON: it can start by itself when its turn comes.' : 'It prints when you press ▶.'))) return;
+                    ob.disabled = true;
+                    if (!await queueOp({op: 'approve', id: it.id})) { ob.disabled = false; pollQueue(); }
+                });
+                ops.appendChild(ob);
+            } else if (['requested', 'claimed'].includes(pr2.state)) {
                 btn('■', 'Cancel the print request', {op: 'print_cancel'});
             } else {
                 const why = printBlockers(it, v);
@@ -2045,16 +2088,71 @@ function startDrag(ev, row) {
 // server reads MakerWorld), and lets the queue recognise the print by its
 // design. A plain name is recognised only when the job has that name.
 const MW_LINK = /makerworld\.com\/(?:[a-z]{2}(?:-[a-z]{2,4})?\/)?models\/\d+/i;
+const MAX_UPLOAD = 95e6;        // uploads.MAX_BYTES
+function pickFile(f) {
+    const b = $('qfilebtn');
+    if (!f) $('qfile').value = '';
+    b.textContent = f ? `📎 ${f.name}` : '📎 .3mf';
+    b.classList.toggle('on', !!f);
+}
+$('qfilebtn').addEventListener('click', () => {
+    if ($('qfile').files.length) pickFile(null); else $('qfile').click();      // a second click takes it out
+});
+$('qfile').addEventListener('change', () => {
+    const f = $('qfile').files[0];
+    if (!f) { pickFile(null); return; }
+    const bad = !/\.3mf$/i.test(f.name) ? 'Pick a Bambu Studio project (.3mf).'
+        : f.size > MAX_UPLOAD ? `The file is larger than ${MAX_UPLOAD / 1e6} MB.` : '';
+    if (bad) { pickFile(null); alert(bad); } else pickFile(f);
+});
+
+// XMLHttpRequest: fetch can't say how much has been sent.
+const sendFile = (f, meta, progress) => new Promise((ok, fail) => {
+    const form = new FormData();
+    form.append('meta', JSON.stringify({...meta, name: f.name}));
+    form.append('file', f, f.name);
+    const x = new XMLHttpRequest();
+    x.open('POST', 'api/queue/upload');
+    x.upload.addEventListener('progress', e => { if (e.lengthComputable) progress(e.loaded / e.total); });
+    x.addEventListener('load', () => ok({status: x.status, text: x.responseText}));
+    x.addEventListener('error', () => fail(new Error('no connection')));
+    x.send(form);
+});
+
+async function addFile(f, meta, btn) {
+    btn.disabled = true;
+    const label = btn.textContent;
+    try {
+        const r = await sendFile(f, meta, p => { btn.textContent = p < 1 ? `${Math.floor(p * 100)}%` : 'Checking…'; });
+        if (r.status === 401) { location.href = '/login'; return; }
+        if (r.status !== 200) { alert(r.text.startsWith('<') ? `Could not send it (HTTP ${r.status}).` : r.text.slice(0, 300)); return; }
+        renderQueue(JSON.parse(r.text));
+        pickFile(null);
+        for (const k of ['qtitle', 'qnote', 'qlink', 'qmin']) $(k).value = '';
+    } catch (err) {
+        alert('Could not send it (no connection).');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = label;
+    }
+}
+
 $('qadd').addEventListener('submit', async ev => {
     ev.preventDefault();
     const title = $('qtitle').value.trim(), link = $('qlink').value.trim();
-    if (!title && !MW_LINK.test(link)) { $('qtitle').classList.add('bad'); $('qtitle').focus(); return; }
+    const file = $('qfile').files[0];
+    if (!file && !title && !MW_LINK.test(link)) { $('qtitle').classList.add('bad'); $('qtitle').focus(); return; }
     $('qtitle').classList.remove('bad');
     const minText = $('qmin').value.trim();
     const minutes = parseDur(minText);
     if (minText && minutes === null) { $('qmin').classList.add('bad'); $('qmin').focus(); return; }
     $('qmin').classList.remove('bad');
-    const btn = ev.submitter || $('qadd').querySelector('button');
+    const btn = $('qadd').querySelector('button[type=submit]');
+    if (file) {
+        if (link) { alert('Send either a file or a link, not both.'); return; }
+        await addFile(file, {title, note: $('qnote').value.trim(), minutes: minutes || '', project: $('qproj').value.trim()}, btn);
+        return;
+    }
     btn.disabled = true;
     const label = btn.textContent;
     // 2.11: a MakerWorld profile for this printer is downloaded to the share first (a few seconds).

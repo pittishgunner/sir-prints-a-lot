@@ -18,6 +18,8 @@ What a logged-in user can reach:
   POST /api/note    set/clear the comment on a past print (see stores.py)
   POST /api/run     delete/restore a past run (hidden from the list, costs kept)
   /api/queue        "Up next" list (GET; POST changes it), see stores.py
+  POST /api/queue/upload  a .3mf picked on the page (2.13, perm queue.upload): queued, but held until
+                    someone who may print presses OK ({"op": "approve"}), see uploads.py
   POST /api/plate   mark the build plate cleared / not cleared (HA helper)
   POST /api/plate/wash  the plate was washed just now {note?} (perm print; plate.py). The wash
                     status ("Plate washed X h / N plates ago", due) is in /api/status as "plate_wash"
@@ -79,6 +81,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import sys
 import time
 import zipfile
@@ -99,6 +102,7 @@ from printfiles import PrintFiles, is_share_path
 from plate import Plate
 import makerworld
 import mwfiles
+import uploads
 from swaps import Swaps
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -147,6 +151,7 @@ STUDIO_MODEL = STUDIO_MODELS.get(PRINTER_MODEL.upper(), f"Bambu Lab {PRINTER_MOD
 BRIDGE_CONVERT = (1, 6, 6)
 SHARE = Path("/share")
 MW_DIR = f"{PRINT_FOLDER}/makerworld"         # <profile instance id>/<file per plate> + index.json
+UPLOAD_DIR = f"{PRINT_FOLDER}/uploads"         # <upload id>/<file per plate>: files sent from the page (2.13)
 COLORS_DIR = f"{PRINT_FOLDER}/.colors"         # <item id>/<file name>: recoloured copies the bridges print
 
 
@@ -334,6 +339,7 @@ ROUTE_PERMS = {
     ("POST", "/api/spool"): "spools.manage",
     ("GET", "/api/spool"): "spools.manage",
     ("POST", "/api/swap"): "spools.manage",
+    ("POST", "/api/queue/upload"): "queue.upload",
     ("POST", "/api/plate"): "print",
     ("POST", "/api/plate/wash"): "print",
     ("POST", "/api/autostart"): "print",
@@ -1154,6 +1160,8 @@ def queue_payload(app) -> dict:
     pf = app["printfiles"]
     for key in ("queued", "printing", "done"):
         out[key] = [{**{k: v for k, v in it.items() if k not in ("session", "session_host", "file")},
+                     # what a sent file was made for (2.13); not who by id
+                     **({"upload": {k: v for k, v in it["upload"].items() if k not in ("id", "user")}} if it.get("upload") else {}),
                      "file_name": it["file"].replace(chr(92), "/").split("/")[-1] if it.get("file") else None,
                      "file_state": file_state(pf, it.get("file")),
                      # plates / time / grams / colours of the .3mf on the share
@@ -1233,18 +1241,18 @@ async def makerworld_files(app, info: dict) -> dict[int, str]:
 
 
 def _cleanup_files(items: list[dict]):
-    """Remove downloaded profiles no queue item names any more (done items
+    """Remove downloaded profiles and uploads no queue item names any more (done items
     leave the queue after 7 days) and recoloured copies older than 2 days."""
     used = {str(i.get("file") or "") for i in items}
-    mw = SHARE.joinpath(*MW_DIR.split("/"))
-    if mw.is_dir():
-        for d in mw.iterdir():
-            if d.is_dir() and not any(u.startswith(f"{MW_DIR}/{d.name}/") for u in used) \
+    for folder, what in ((MW_DIR, "MakerWorld profile"), (UPLOAD_DIR, "upload")):
+        base = SHARE.joinpath(*folder.split("/"))
+        for d in (base.iterdir() if base.is_dir() else ()):
+            if d.is_dir() and not any(u.startswith(f"{folder}/{d.name}/") for u in used) \
                     and time.time() - d.stat().st_mtime > 24 * 3600:
                 for f in d.iterdir():
                     f.unlink(missing_ok=True)
                 d.rmdir()
-                log.info("MakerWorld: removed the files of profile %s (no queue item uses them)", d.name)
+                log.info("Print files: removed the files of %s %s (no queue item uses them)", what, d.name)
     cdir = SHARE.joinpath(*COLORS_DIR.split("/"))
     if cdir.is_dir():
         for d in cdir.iterdir():
@@ -1369,6 +1377,7 @@ async def queue_get(request: web.Request) -> web.Response:
 async def queue_op(request: web.Request) -> web.Response:
     """Up next: {"op": "add", "title", "note", "link", "minutes"}, {"op": "order", "ids": [...]},
     {"op": "colors", "id", "colors": {"<filament id>": "A2"}} (2.11, queue_colors)
+    {"op": "approve", "id"} (2.13, perm print: a file sent from the page may print)
     or {"op": "move"|"remove"|"done"|"requeue"|"edit", "id", ...}."""
     body = await json_body(request)
     hist = request.app["history"]
@@ -1388,6 +1397,8 @@ async def queue_op(request: web.Request) -> web.Response:
             if not is_share_path(f):
                 raise web.HTTPBadRequest(text="file must be a .3mf on HA's share, named by its path there "
                                               "(e.g. print_jobs/cube.3mf); pshare.py copies a local file there (update pshare)")
+            if f.startswith(UPLOAD_DIR + "/"):
+                raise web.HTTPBadRequest(text="a file sent from the page is only queued by its upload (and approved on the page)")
             if not pf.exists(f):
                 raise web.HTTPBadRequest(text=f"{f} is not on HA's share")
             body["file"] = f
@@ -1396,7 +1407,9 @@ async def queue_op(request: web.Request) -> web.Response:
             host = str(request.headers.get("X-Bridge-Host") or "").strip()[:80]
             if host:
                 body["session_host"] = host
-    need(request, "print" if body.get("op") in ("print", "print_cancel") else "queue.edit")
+    need(request, "print" if body.get("op") in ("print", "print_cancel", "approve") else "queue.edit")
+    if body.get("op") == "approve":
+        return await queue_approve(request, body)
     if body.get("op") == "colors":
         return await queue_colors(request, body)
     if body.get("op") == "reprint":
@@ -1423,6 +1436,8 @@ async def queue_op(request: web.Request) -> web.Response:
                 bad = file_problem(pf, (it or {}).get("file")) if it else None
                 if bad:
                     why.append(bad)
+                if (it or {}).get("held"):
+                    why.append("the file was sent from outside and waits for an OK first")
                 if not why and needs_convert(it) and not any(can_take(b, it) for b in bridge_hosts()):
                     why.append(f"it was made for the {it['mw'].get('converted_from') or 'another printer'} and needs a print "
                                f"bridge {'.'.join(map(str, BRIDGE_CONVERT))} or newer to convert it")
@@ -1525,6 +1540,137 @@ async def queue_op(request: web.Request) -> web.Response:
     return web.json_response(queue_payload(request.app))
 
 
+# ---------------------------------------------------------------- files sent from the page (2.13)
+
+async def _read_upload(request: web.Request, tmp: Path) -> tuple[dict, str]:
+    """The form's parts: "meta" (JSON) first, then "file", streamed to `tmp`."""
+    too_big = web.HTTPRequestEntityTooLarge(max_size=uploads.MAX_BYTES, actual_size=request.content_length or 0,
+                                            text=f"The file is larger than {uploads.MAX_BYTES // 1_000_000} MB.")
+    if (request.content_length or 0) > uploads.MAX_BYTES + 100_000:
+        raise too_big
+    if not request.content_type.startswith("multipart/"):
+        raise web.HTTPBadRequest(text="send the file as a form")
+    meta, name = {}, None
+    reader = await request.multipart()
+    while (part := await reader.next()) is not None:
+        if not hasattr(part, "read_chunk"):
+            raise web.HTTPBadRequest(text="bad form")
+        if part.name == "meta":
+            raw = b""
+            while chunk := await part.read_chunk():
+                raw += chunk
+                if len(raw) > 20_000:
+                    raise web.HTTPBadRequest(text="the note is too long")
+            try:
+                meta = json.loads(raw)
+            except ValueError:
+                meta = None
+            if not isinstance(meta, dict):
+                raise web.HTTPBadRequest(text="bad form")
+        elif part.name == "file" and name is None:
+            name, size = part.filename or "", 0
+            with tmp.open("wb") as out:
+                while chunk := await part.read_chunk(1 << 18):
+                    size += len(chunk)
+                    if size > uploads.MAX_BYTES:
+                        raise too_big
+                    await asyncio.to_thread(out.write, chunk)
+    if name is None:
+        raise web.HTTPBadRequest(text="no file")
+    return meta, str(meta.get("name") or name)[:200]       # meta's: no doubt about how the form encoded it
+
+
+async def queue_upload(request: web.Request) -> web.Response:
+    """A Bambu Studio project from the page (perms queue.upload + queue.edit): checked,
+    stored on the share without its G-code, one held queue item per plate (uploads.py)."""
+    need(request, "queue.edit")
+    hist, by, uid = request.app["history"], who(request), (request.get("user") or {}).get("id")
+    waiting = {(i.get("upload") or {}).get("id") for i in hist.queue.items()
+               if i.get("held") and (i.get("upload") or {}).get("user") == uid}
+    if len(waiting) >= uploads.MAX_WAITING:
+        raise web.HTTPConflict(text=f"{len(waiting)} of your files already wait for an OK. Send more once they are approved or removed.")
+    up = secrets.token_hex(6)
+    rel_dir = f"{UPLOAD_DIR}/{up}"
+    base = SHARE.joinpath(*rel_dir.split("/"))
+    queued = False
+    try:
+        await asyncio.to_thread(base.mkdir, parents=True, exist_ok=True)
+        if shutil.disk_usage(base).free < uploads.MIN_FREE:
+            raise web.HTTPInsufficientStorage(text="Home Assistant's disk is almost full.")
+        tmp = base / ".upload.part"
+        meta, name = await _read_upload(request, tmp)
+        try:
+            async with UPLOAD_LOCK:      # one at a time: a project can take a lot of memory
+                info = await asyncio.to_thread(uploads.inspect, tmp)
+                sliced = await asyncio.to_thread(uploads.slice_results, tmp)
+                files = await asyncio.to_thread(uploads.store, tmp, SHARE, rel_dir, name, info)
+        except uploads.Refused as err:
+            log.info("Queue upload by %s (%s) refused: %s", by, client_ip(request), err)
+            raise web.HTTPUnprocessableEntity(text=f"Not added: {err}.")
+        title = str(meta.get("title") or "").strip() or re.sub(r"\.3mf$", "", name, flags=re.I).strip() or "Upload"
+        mw = {}
+        if info["printer"] and info["printer"] != STUDIO_MODEL:
+            # Like a MakerWorld profile for another printer (2.11.2): the bridge converts its copy.
+            made_for = info["printer"].removeprefix("Bambu Lab ")
+            mw = {"convert_to": f"{STUDIO_MODEL} {info['nozzle'] or 0.4:g} nozzle", "converted_from": made_for,
+                  "note": f"made for the {made_for}: the print bridge converts it for the {PRINTER_MODEL} (Bambu Studio slices it again)"}
+        project = str(meta.get("project") or "").strip() or (title[:80] if len(files) > 1 else "")
+        pid = await asyncio.to_thread(hist.projects.ensure, project, by) if project else ""
+        names = {p["index"]: p["name"] for p in info["plates"]}
+        for n, path in sorted(files.items()):
+            est = sliced.get(n) or {}
+            extra = {"held": True, "filaments": est.get("filaments"),
+                     "mw": {**mw, **({"weight": est["weight"]} if est.get("weight") else {})},
+                     "upload": {"id": up, "user": uid, **{k: info[k] for k in ("nozzle", "flow", "bed", "gcode") if info.get(k)}}}
+            body = {"op": "add", "title": title if len(files) == 1 else f"{title} · {names.get(n) or f'plate {n}'}", "file": path,
+                    "note": meta.get("note"), "project": pid,
+                    "minutes": (meta.get("minutes") if len(files) == 1 else None) or (max(1, round(est["prediction"] / 60)) if est.get("prediction") else None)}
+            await asyncio.to_thread(hist.queue.op, body, by, extra)
+            queued = True
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err))
+    finally:
+        if not queued:
+            await asyncio.to_thread(shutil.rmtree, base, True)
+    await refresh_print_files(request.app)
+    log.info("Queue upload by %s (%s): %s, %d plate(s), waits for an OK", by, client_ip(request), name[:100], len(files))
+    await audit(request, "queue upload", f"{title} ({len(files)} plate(s))" if len(files) > 1 else title)
+    asyncio.create_task(hist.publish(force=True))
+    asyncio.create_task(_push_upload(request.app, up, title, by))
+    return web.json_response(queue_payload(request.app))
+
+
+async def queue_approve(request: web.Request, body: dict) -> web.Response:
+    """Someone who may print looked at a sent file: ▶ and auto-start may take it now."""
+    if request.get("claude"):
+        raise web.HTTPForbidden(text="approving a sent file is the owner's decision: press OK on the page")
+    hist, by = request.app["history"], who(request)
+    try:
+        item = await asyncio.to_thread(hist.queue.approve, str(body.get("id") or ""), by)
+    except KeyError:
+        raise web.HTTPNotFound(text="no such item")
+    except ValueError as err:
+        raise web.HTTPConflict(text=str(err))
+    log.info("Queue approve %s by %s (%s)", item["id"], by, client_ip(request))
+    await audit(request, "queue approve", item.get("title") or item["id"])
+    asyncio.create_task(hist.publish(force=True))
+    return web.json_response(queue_payload(request.app))
+
+
+async def _push_upload(app, up: str, title: str, by: str):
+    """Tells the owner's phone (option notify_service; unset = page only)."""
+    service = (OPTIONS.get("notify_service") or "").strip().removeprefix("notify.")
+    if not service:
+        return
+    url = (OPTIONS.get("public_url") or "").strip().rstrip("/")
+    await _ha_post(app, f"services/notify/{service}", {
+        "title": "📥 A file for the printer", "message": f"{by} sent \"{title}\". It waits in Up next for your OK.",
+        "data": {"tag": f"pshare_upload_{up}", "group": "printer_share_uploads", **({"url": url} if url else {})}})
+
+
+UPLOAD_LOCK = asyncio.Lock()
+
+
 # ---------------------------------------------------------------- auto-start
 
 # While the switch (AUTOSTART_ENTITY) is on and everything is ready (plate
@@ -1534,7 +1680,9 @@ async def queue_op(request: web.Request) -> web.Response:
 # countdown shows on the page and on the phone; Cancel (page, phone, or the
 # HA button) stops it, and that item then waits until the plate is cleared
 # again, the first item changes, or the switch is turned off and on.
-# The order is respected: an unprintable first item blocks, it isn't skipped.
+# The order is respected: an unprintable first item blocks, it isn't skipped. Only
+# files sent from the page that still wait for an OK (held, 2.13) are passed over:
+# someone else's upload must not stop the owner's queue.
 AUTO: dict = {"countdown": None, "skip": None, "plate_epoch": 0, "last_plate": None, "cancel_seen": None,
               "waiting": None, "on": False}
 
@@ -1576,16 +1724,19 @@ async def autostart_cancel(app, reason: str, by_user: bool):
 def autostart_blockers(item: dict | None, items: list[dict], st: dict, pc) -> list[str]:
     """Why the first queued item can't auto-start now (empty = it can)."""
     if not item:
-        return ["the queue is empty"]
+        return ["the queue is empty" if not any(i.get("held") for i in items) else "the files sent to the queue wait for an OK"]
     why = []
     pr = (item.get("print") or {}).get("state")
+    # Files still waiting for an OK are passed over, so the next one may not be the first row.
+    top = next((i for i in items if i.get("status") == "queued"), item)
+    nr = "#1" if top.get("id") == item.get("id") else f"'{item.get('title')}'"
     bad = file_problem(pc, item.get("file"))
     if bad:
-        why.append(f"#1 can't be printed from here: {bad}" + (", or move a printable one up" if not item.get("file") else ""))
+        why.append(f"{nr} can't be printed from here: {bad}" + (", or move a printable one up" if not item.get("file") else ""))
     if pr in ("refused", "failed", "cancelled"):
-        why.append("#1's last attempt was not sent: press ▶ to try it again")
+        why.append(f"{nr}'s last attempt was not sent: press ▶ to try it again")
     if pr in ("sent", "started"):
-        why.append("#1 was just sent and hasn't started yet")
+        why.append(f"{nr} was just sent and hasn't started yet")
     if any((i.get("print") or {}).get("state") in stores.IN_FLIGHT for i in items):
         why.append("a print is being sent")
     if not usable_bridges():
@@ -1630,7 +1781,7 @@ async def autostart_tick(app):
         await autostart_cancel(app, "auto-start was switched off", False)
         return
     items = hist.queue.items()
-    first = next((i for i in items if i.get("status") == "queued"), None)
+    first = next((i for i in items if i.get("status") == "queued" and not i.get("held")), None)
     why = autostart_blockers(first, items, vals, app["printfiles"])
     AUTO["waiting"] = why[0] if why else None
     cd = AUTO["countdown"]
@@ -2275,7 +2426,7 @@ async def on_startup(app: web.Application):
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             pass
     app["files"] = SharedFiles()
-    app["printfiles"] = PrintFiles(stores.DB, "/share", (PRINT_FOLDER, "printer_files"))
+    app["printfiles"] = PrintFiles(stores.DB, "/share", (PRINT_FOLDER, "printer_files"), (UPLOAD_DIR,))
     await asyncio.to_thread(stores.DB.kv_delete, "pc_files", "pc_thumbs")   # 2.10: the PC lists are gone
     app["history"] = History(app["http"], HA_API, HA_TOKEN, OPTIONS, PREFIX)
     app["history"].printfiles = app["printfiles"]      # queue estimates from sliced .3mf files
@@ -2373,6 +2524,7 @@ def main():
     app.router.add_post("/api/admin/orders", admin_orders_post)
     app.router.add_get("/api/queue", queue_get)
     app.router.add_post("/api/queue", queue_op)
+    app.router.add_post("/api/queue/upload", queue_upload)
     app.router.add_post("/api/plate", plate)
     app.router.add_post("/api/plate/wash", plate_wash)
     app.router.add_get("/api/admin/plate", admin_plate_get)

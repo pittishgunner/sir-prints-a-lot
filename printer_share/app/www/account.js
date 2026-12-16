@@ -65,7 +65,7 @@ async function api(path, body) {
 
 let ACC = null, USERS = null, openUser = null;
 const can = p => !!(ACC && ACC.me && ACC.me.perms.includes(p));
-const PERM_SHORT = {'history.annotate': 'Comments & favourites', 'queue.edit': 'Queue', 'print': 'Start prints',
+const PERM_SHORT = {'history.annotate': 'Comments & favourites', 'queue.edit': 'Queue', 'queue.upload': 'Send files', 'print': 'Start prints',
                     'history.manage': 'Delete runs', 'spools.manage': 'Spools', 'control': 'Printer control',
                     'users.manage': 'Manage people'};
 

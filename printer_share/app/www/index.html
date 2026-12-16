@@ -328,6 +328,7 @@
   /* Rows have one fixed height so drag-and-drop can move them by whole rows. */
   .q { display: grid; grid-template-columns: 26px 72px minmax(0, 1fr) auto auto; gap: 10px; align-items: center; background: var(--card2);
        border-radius: 10px; padding: 6px 8px 6px 6px; height: 84px; transition: transform .15s ease, box-shadow .3s; position: relative; }
+  .q.upw { height: auto; min-height: 84px; }      /* a sent file's warnings may take a line more (2.13) */
   .q.flash { box-shadow: inset 0 0 0 2px var(--green); }
   .q[hidden] { display: none; }
   .q.qin { margin-left: 14px; }
@@ -384,6 +385,7 @@
   dialog.cdlg .cbar button:disabled { opacity: .45; cursor: default; }
   .q .t .l2 .mut { color: var(--muted); }
   .q .t .l3 { color: var(--muted); font-size: 12px; }
+  .q .t .l3.upwarn { color: var(--warn); white-space: normal; }
   .q .t .l4 { color: var(--dim); font-size: 11.5px; }
   .q .t .l4 a { margin: 0; font-size: 11.5px; }
   .q .t .warn { color: var(--warn); }
@@ -424,6 +426,8 @@
   .qbridge.on::before { background: var(--green); }
   .q .ops .pbtn { background: var(--green); color: #fff; }
   .q .ops .pbtn:hover { background: var(--green2); }
+  .q .ops .okbtn { width: auto; padding: 0 9px; background: var(--warn); color: #1b1c20; font-weight: 700; }
+  .q .ops .okbtn:hover { background: var(--warn); filter: brightness(1.12); }
   .q .ops .pbtn:disabled { background: var(--card3); color: var(--muted); opacity: .45; }
   .q .t .chip.pst { margin: 0 0 0 8px; }
   .q .t .chip.busy { background: #4c9dff22; color: var(--blue); }
@@ -439,14 +443,17 @@
     .q .grip { grid-row: 1 / 3; width: 22px; }
     .q .qpic { grid-row: 1 / 3; width: 56px; height: 56px; }
     .q .t { grid-column: 3 / 5; }
-    .q .t .l3 { display: none; }
+    .q .t .l3:not(.upwarn) { display: none; }
+    .q.upw { height: auto; min-height: 96px; }
     .q .est { grid-column: 3; justify-self: start; text-align: left; padding-left: 0; padding-right: 0;
               max-width: 100%; overflow: hidden; text-overflow: ellipsis; }   /* never under the buttons */
     .q .est small { display: inline; margin-left: 4px; }
     .q .est small .dw { display: none; }      /* "done" (2.5): ~Fri 01:32 only */
     .q .ops { grid-column: 4; }
   }
-  .qadd { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1.1fr) minmax(0, .7fr) minmax(0, .9fr) minmax(0, .9fr) auto; gap: 6px; margin-top: 8px; }
+  .qadd { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1.1fr) minmax(0, .7fr) minmax(0, .9fr) minmax(0, .9fr) auto auto; gap: 6px; margin-top: 8px; }
+  .qadd .qfile { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .qadd .qfile.on { background: var(--green); color: #fff; }
   .qadd input, .hdel input { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 9px; padding: 7px 10px;
                 font: inherit; font-size: 13px; min-width: 0; }
   .qadd input:focus { outline: none; border-color: var(--green); }
@@ -506,7 +513,7 @@
     .grid-mid { grid-template-columns: 1fr 1fr; }
     .grid-mid .ams { grid-column: 1 / -1; }
     .grid-bot { grid-template-columns: 1fr; }
-    .qadd { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, .7fr) minmax(0, .9fr) auto; }
+    .qadd { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, .7fr) minmax(0, .9fr) auto auto; }
     .qadd #qnote { display: none; }
   }
   @media (max-width: 640px) {
@@ -524,6 +531,7 @@
     .flist { grid-template-columns: 1fr; }
     .qadd { grid-template-columns: minmax(0, 1fr) 96px auto; }
     .qadd #qlink { grid-column: 1 / -1; }
+    .qadd .qfile { grid-column: 1 / -1; order: 1; max-width: none; }
     .qadd #qnote, .qadd #qproj { display: none; }
     .upnext { padding: 12px; }
   }
@@ -597,6 +605,9 @@
       <input id="qproj" placeholder="Project (optional)" maxlength="80" list="projlist"
              title="Plates that belong together (e.g. Gridfinity drawer): they get one header in the queue and fold into one row in the history. Stays filled for the next plate. Everyone who sees the page sees the name.">
       <input id="qnote" placeholder="Note (optional)" maxlength="500">
+      <button class="btn ghost qfile" id="qfilebtn" type="button" hidden
+              title="Send a Bambu Studio project (.3mf, saved with File > Save Project). It waits in the queue until someone who may start prints says OK.">📎 .3mf</button>
+      <input id="qfile" type="file" hidden>
       <button class="btn" type="submit">Add</button>
     </form>
     <datalist id="projlist"></datalist>
@@ -615,6 +626,10 @@
             <li><b>↻ on a past print</b> in Print history: puts it in the queue again with its picture, filaments, time and cost.
               ✓ there means it's already queued.</li>
             <li><b>Just a name</b>: a reminder line. Use the printer job's exact name, or it can't be ticked off by itself.</li>
+            <li><b>📎 .3mf</b> (only for people allowed to send files): a Bambu Studio project from your phone or computer
+              (File → Save Project; not the exported sliced file). It goes into the queue but waits: nothing prints it, not even
+              auto-start, until someone who may start prints presses OK on the row. A project with several plates becomes one row
+              per plate.</li>
             <li>Claude sessions add finished, sliced jobs (a .3mf they put on Home Assistant's share) with their own notes.</li>
           </ul>
         </section>

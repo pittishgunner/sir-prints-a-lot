@@ -364,7 +364,8 @@ class Queue(JsonFile):
                         item[k] = text(k, limit)
                 if minutes():
                     item["minutes"] = minutes()
-                for k in ("design_id", "mw", "filaments", "thumb"):
+                # held / upload (2.13): a file sent from the page waits for approve().
+                for k in ("design_id", "mw", "filaments", "thumb", "held", "upload"):
                     if (extra or {}).get(k):
                         item[k] = extra[k]
                 ids = {i.get("id") for i in items}
@@ -534,10 +535,24 @@ class Queue(JsonFile):
                 raise ValueError("only a queued item can be printed")
             if not it.get("file"):
                 raise ValueError("this item has no file to print")
+            if it.get("held"):
+                raise ValueError("this file was sent from outside and waits for an OK first")
             busy = next((i for i in data["items"] if (i.get("print") or {}).get("state") in IN_FLIGHT), None)
             if busy:
                 raise ValueError(f"'{busy['title']}' is already being sent")
             it["print"] = {"state": "requested", "at": now_iso(), "by": by}
+            return dict(it)
+        return self.write(mutate)
+
+    def approve(self, iid: str, by: str) -> dict:
+        """Someone who may print looked at a file sent from the page (2.13): it can print now."""
+        def mutate(data):
+            it = next((i for i in data["items"] if i.get("id") == iid), None)
+            if it is None:
+                raise KeyError("no such item")
+            if not it.pop("held", None):
+                raise ValueError("this item isn't waiting for an OK")
+            it["upload"] = {**(it.get("upload") or {}), "ok_by": by, "ok_at": now_iso()}
             return dict(it)
         return self.write(mutate)
 

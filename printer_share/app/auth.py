@@ -38,6 +38,7 @@ MIN_PASSWORD = 8
 PERMS = {
     "history.annotate": "Comment on and star past prints",
     "queue.edit": "Add, edit, reorder and remove queue items, re-print",
+    "queue.upload": "Send .3mf files to the queue (each waits for an OK from someone who may start prints)",
     "print": "Start prints (▶), auto-start, mark the plate clear",
     "history.manage": "Delete and restore past runs",
     "spools.manage": "Change spools and filament",
