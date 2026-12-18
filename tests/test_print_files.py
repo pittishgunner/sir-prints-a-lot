@@ -264,6 +264,23 @@ async def http_tests():
     cube = next(i for i in hist.queue.items() if i["title"] == "cube")
     check(cube.get("thumb") and cube.get("thumb_top") and cube["thumb"] != cube["thumb_top"],
           "its previews come from the share at once (no bridge needed)")
+    # Another file for the item (re-exported in another colour, new name): its previews, not the old ones.
+    make_3mf(SHARE / "print_jobs" / "cube_grey.3mf", shade=120)
+    old = (cube["thumb"], cube["thumb_top"])
+    r = await c.post("/api/queue", json={"op": "edit", "id": cube["id"], "file": "print_jobs/cube_grey.3mf"}, headers=TOK)
+    grey = next(i for i in hist.queue.items() if i["id"] == cube["id"])
+    check(r.status == 200 and grey.get("thumb") and grey.get("thumb_top") and grey["thumb"] not in old
+          and grey["thumb_top"] not in old, "edit --file: the new file's previews replace the old ones")
+    # The same name re-sliced (the file changed on the share): new previews too.
+    make_3mf(SHARE / "print_jobs" / "cube_grey.3mf", shade=180)
+    os.utime(SHARE / "print_jobs" / "cube_grey.3mf", (time.time() + 5, time.time() + 5))
+    old = (grey["thumb"], grey["thumb_top"])
+    r = await c.post("/api/queue", json={"op": "edit", "id": cube["id"], "file": "print_jobs/cube_grey.3mf"}, headers=TOK)
+    again = next(i for i in hist.queue.items() if i["id"] == cube["id"])
+    check(r.status == 200 and again.get("thumb") and again["thumb"] not in old, "edit --file, same name re-sliced: new previews")
+    r = await c.post("/api/queue", json={"op": "edit", "id": cube["id"], "file": "print_jobs/cube.3mf"}, headers=TOK)
+    cube = next(i for i in hist.queue.items() if i["id"] == cube["id"])
+    check(r.status == 200 and cube.get("thumb"), "back to the first file, with its previews")
     view = await (await c.get("/api/queue", headers=TOK)).json()
     row = view["queued"][0]
     check(row["file_state"] == "share" and row["fileinfo"]["prediction"] == 5400 and "file" not in row

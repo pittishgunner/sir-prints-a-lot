@@ -414,6 +414,11 @@ class Queue(JsonFile):
                     if link and not re.match(r"^https?://", link):
                         raise ValueError("link must start with http(s)://")
                     it["link"] = link
+                if text("file", 500):
+                    # A new file, or the same name re-sliced: its own previews replace the old ones
+                    # (refresh_print_files fills them from the file at once).
+                    it.pop("thumb", None)
+                    it.pop("thumb_top", None)
                 for k, limit in (("file", 500), ("session", 80), ("session_host", 80), ("project", 16)):
                     if k in body:
                         if text(k, limit):
