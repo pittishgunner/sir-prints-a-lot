@@ -105,10 +105,13 @@
   .meta { display: flex; justify-content: space-between; color: var(--muted); font-size: 14px; margin-top: 8px; gap: 8px; flex-wrap: wrap; }
   .meta b { color: var(--text); }
   /* Under the progress bar: started (left) · time left (centre) · ends (right). */
-  .times { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 8px; margin-top: 8px;
-           color: var(--muted); font-size: 14px; white-space: nowrap; }
-  .times > :nth-child(2) { text-align: center; }
-  .times > :last-child { text-align: right; }
+  /* Sized by their text, never on top of each other: a long "Started Yesterday 23:25" pushes the
+     others along, and what doesn't fit goes to the next line, "Ends" / "Finished" still on the right (2.13.2). */
+  .times { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; margin-top: 8px;
+           color: var(--muted); font-size: 14px; }
+  .times > span { white-space: nowrap; }
+  .times > span:empty { display: none; }
+  .times > :last-child { margin-left: auto; text-align: right; }
   .times b { color: var(--text); }
   .steps { display: flex; align-items: flex-start; margin-top: 12px; }
   .step { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; position: relative; font-size: 13px;

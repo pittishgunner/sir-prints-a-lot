@@ -1514,10 +1514,10 @@ function queueGroupHead(pid, items, lastEta, folded, printingToo) {
     tg.title = folded ? 'Show its plates' : 'Fold the project';
     tg.append(el('span', 'qg-a', folded ? '▸' : '▾'), el('span', '', '📁 '), el('b', '', p.name));
     const secs = items.reduce((n, it) => n + (it.est_s || 0), 0), unknown = items.filter(it => !it.est_s).length;
-    const facts = [`${items.length} plates${printingToo ? ' (+1 printing)' : ''}`];
+    const facts = [`${items.length} plate${items.length === 1 ? '' : 's'}${printingToo ? ' (+1 printing)' : ''}`];
     if (secs) facts.push(`≈ ${fmtDur(secs)}${unknown ? ` + ${unknown} without estimate` : ''}`);
     if (lastEta) facts.push(`all done ~${dayClock(new Date(lastEta))} (realistic)`);
-    if (folded) facts.push(`${items.length - 1} more folded`);
+    if (folded && items.length > 1) facts.push(`${items.length - 1} more folded`);
     tg.appendChild(el('small', '', facts.join(' · ')));
     tg.addEventListener('click', () => {
         if (folded) qFold[pid] = false; else delete qFold[pid];    // only "open" is stored (folded is the default)
@@ -1822,16 +1822,28 @@ function renderQueue(v) {
         r.append(grip, pic, tx, est, ops);
         return r;
     };
-    printing.forEach(it => box.appendChild(row(it, 0, true)));
+    // The plate printing now joins the group of its project's next plates (2.13.2):
+    // one printing + one queued plate of a project get a header too.
+    const pid0 = queued.length && queued[0].project && projectsMap[queued[0].project] ? queued[0].project : null;
+    const lead = pid0 ? printing.find(p => p.project === pid0) : null;
+    printing.filter(it => it !== lead).forEach(it => box.appendChild(row(it, 0, true)));
     // Projects (2.4): consecutive items of one project get a header and fold
     // (by default); a folded group still shows its next plate. The order stays exactly as queued.
     for (let n = 0; n < queued.length;) {
         const pid = queued[n].project && projectsMap[queued[n].project] ? queued[n].project : null;
         let end = n + 1;
         while (pid && end < queued.length && queued[end].project === pid) end++;
-        if (!pid || end - n < 2) { for (; n < end; n++) box.appendChild(row(queued[n], n, false)); continue; }
+        const withLead = n === 0 && !!lead;
+        if (!pid || end - n + (withLead ? 1 : 0) < 2) { for (; n < end; n++) box.appendChild(row(queued[n], n, false)); continue; }
         const folded = qFold[pid] !== false;
-        box.appendChild(queueGroupHead(pid, queued.slice(n, end), eta[end - 1], folded, n === 0 && printing.some(p => p.project === pid)));
+        box.appendChild(queueGroupHead(pid, queued.slice(n, end), eta[end - 1], folded, withLead));
+        if (withLead) {
+            const r = row(lead, 0, true);
+            r.classList.add('qin');
+            const tag = r.querySelector('.qproj');
+            if (tag) tag.textContent = '📁';
+            box.appendChild(r);
+        }
         for (const first = n; n < end; n++) {
             const r = row(queued[n], n, false);
             r.classList.add('qin');
