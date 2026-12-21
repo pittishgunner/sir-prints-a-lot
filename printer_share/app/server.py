@@ -1276,7 +1276,7 @@ async def colored_job(app, job: dict) -> dict:
     if not colors:
         return job
     trays = {t["slot"]: t for t in await app["history"].trays(with_empty=True)}
-    want = {}
+    want, picked = {}, {}
     for fid, c in colors.items():
         t = trays.get(c.get("slot"))
         if not t or t.get("empty"):
@@ -1284,6 +1284,7 @@ async def colored_job(app, job: dict) -> dict:
         if _hex(t.get("color")) != _hex(c.get("color")) or str(t.get("type") or "") != str(c.get("type") or ""):
             raise ValueError(f"{c['slot']} holds another filament now ({t.get('name') or t.get('type')}): pick the colours again")
         want[int(fid)] = "#" + _hex(t.get("color"))
+        picked[int(fid)] = {"filament_id": t.get("filament_id"), "type": t.get("type")}
     src = app["printfiles"].local(job.get("file"))
     # The file keeps its name: Studio names the print job (and so the history entry) after it.
     iid = re.sub(r"[^\w-]", "", str(job["id"]))
@@ -1293,8 +1294,12 @@ async def colored_job(app, job: dict) -> dict:
     def write():
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst.with_name(f".{dst.name}.part")
-        mwfiles.recolor(src, tmp, want)
+        # The tray's preset too: Studio's send dialog matches filament ids before colours (2.13.3).
+        changed = mwfiles.recolor(src, tmp, want, picked)
         os.replace(tmp, dst)
+        if changed:
+            log.info("Picked colours of %s: filament presets %s", job["id"],
+                     ", ".join(f"{k} -> {v}" for k, v in sorted(changed.items())))
     try:
         await asyncio.to_thread(write)
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as err:

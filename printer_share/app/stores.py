@@ -639,9 +639,25 @@ class Queue(JsonFile):
         """A print is running: mark its queue item as printing (once per job).
         The item the bridge just sent wins; then the first queued item with the
         print's MakerWorld design (from its cloud task); then the first with the
-        same name. Returns the item when it changed."""
+        same name. Returns the item when it changed.
+        One printer, one job: while an item is printing, a new start for the
+        running job is that job's real start (the integration fills it in a
+        minute after the recorder's first guess), so it re-dates that item and
+        claims nothing else (2.13.3)."""
         items = self.items()
-        if any(i.get("status") == "printing" and i.get("started") == start for i in items):
+        printing = [i for i in items if i.get("status") == "printing"]
+        if printing:
+            if start and not any(i.get("started") == start for i in printing):
+                pid = printing[0]["id"]
+
+                def redate(data):
+                    for it in data["items"]:
+                        if it.get("id") == pid:
+                            it["started"] = start
+                            if title:
+                                it["job_title"] = title
+                self.write(redate)
+                log.info("Queue: '%s' started at %s (the printer's own start time)", printing[0]["title"], start)
             return None
         hit = next((i for i in items if i.get("status") == "queued"
                     and (i.get("print") or {}).get("state") in ("sending", "sent")), None)

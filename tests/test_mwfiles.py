@@ -169,6 +169,32 @@ for bad, what in (({3: "#000000"}, "unknown filament"), ({1: "red"}, "bad colour
     except ValueError:
         check(True, f"recolor refuses: {what}")
 
+# The picked tray's preset (2.13.3): Studio's send dialog matches the filament id before the colour.
+check(mwfiles.system_preset("Bambu Lab P2S 0.4 nozzle", "gfl99") == "Generic PLA @BBL P2S"
+      and mwfiles.system_preset("Bambu Lab P2S 0.4 nozzle", "GFG02") == "Bambu PETG HF @BBL P2S 0.4 nozzle"
+      and mwfiles.system_preset("Bambu Lab P2S 0.4 nozzle", "GFZZZ") is None and mwfiles.system_preset(None, "GFL99") is None,
+      "system presets by printer and filament id (names aren't regular)")
+pre = SCRATCH / "pre.3mf"
+with zipfile.ZipFile(one) as zin, zipfile.ZipFile(pre, "w") as zout:
+    for i in zin.infolist():
+        d = zin.read(i.filename)
+        if i.filename == "Metadata/project_settings.config":
+            d = json.dumps({**json.loads(d), "printer_settings_id": "Bambu Lab P2S 0.4 nozzle",
+                            "filament_settings_id": ["Bambu PLA Basic @BBL P2S", "Bambu PETG HF @BBL P2S 0.4 nozzle"],
+                            "filament_ids": ["GFA00", "GFG02"]})
+        zout.writestr(i, d)
+changed = mwfiles.recolor(pre, dst, {1: "#8CC43F", 2: "#000000"},
+                          {1: {"filament_id": "GFL99", "type": "PLA"}, 2: {"filament_id": "GFG02", "type": "PETG"}})
+ps = json.loads(zipfile.ZipFile(dst).read("Metadata/project_settings.config"))
+check(changed == {1: "Generic PLA @BBL P2S"}
+      and ps["filament_settings_id"] == ["Generic PLA @BBL P2S", "Bambu PETG HF @BBL P2S 0.4 nozzle"]
+      and ps["filament_ids"] == ["GFL99", "GFG02"] and ps["filament_type"] == ["PLA", "PETG"]
+      and ps["filament_colour"] == ["#8CC43F", "#000000"], f"a picked tray's preset goes into the copy -> {changed}")
+mwfiles.recolor(pre, dst, {1: "#8CC43F"}, {1: {"filament_id": "", "type": "PLA"}})
+ps = json.loads(zipfile.ZipFile(dst).read("Metadata/project_settings.config"))
+check(ps["filament_settings_id"][0] == "Bambu PLA Basic @BBL P2S" and ps["filament_ids"][0] == "GFA00"
+      and ps["filament_colour"][0] == "#8CC43F", "a tray without a filament id: only the colour changes")
+
 # ---------------------------------------------------------------- which profile
 print("== makerworld.pick: the profile for this printer")
 

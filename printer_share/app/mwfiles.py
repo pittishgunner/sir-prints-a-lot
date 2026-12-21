@@ -36,6 +36,7 @@ import math
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+from pathlib import Path
 
 MODEL = "3D/3dmodel.model"
 MODEL_RELS = "3D/_rels/3dmodel.model.rels"
@@ -277,14 +278,39 @@ def project_filaments(data_or_zip) -> list[dict]:
              "type": str(types[n]) if n < len(types) else None} for n, c in enumerate(colors)]
 
 
-def recolor(src, dst, colors: dict[int, str]):
+_SYSTEM: dict | None = None
+
+
+def system_preset(printer: str | None, filament_id: str | None) -> str | None:
+    """The system filament preset Studio has for `filament_id` (an AMS tray's,
+    e.g. GFL99) on the printer preset `printer` ("Bambu Lab P2S 0.4 nozzle"):
+    "Generic PLA @BBL P2S". From filament_presets.json ("system",
+    tools/filament_presets.py); None when unknown."""
+    global _SYSTEM
+    if _SYSTEM is None:
+        try:
+            with open(Path(__file__).with_name("filament_presets.json"), encoding="utf-8") as fh:
+                _SYSTEM = json.load(fh).get("system") or {}
+        except (OSError, ValueError):
+            _SYSTEM = {}
+    return ((_SYSTEM.get(str(printer or "")) or {}).get(str(filament_id or "").strip().upper())) or None
+
+
+def recolor(src, dst, colors: dict[int, str], trays: dict[int, dict] | None = None) -> dict[int, str]:
     """Copy the project `src` to `dst` (paths or file objects) with filament
-    `id` (1-based) set to colour "#RRGGBB" for each entry of `colors`."""
+    `id` (1-based) set to colour "#RRGGBB" for each entry of `colors`.
+    trays = {id: {"filament_id", "type"}} of the AMS trays picked for them:
+    those filaments also take the tray's system preset (filament_settings_id,
+    filament_ids, filament_type), since Studio's send dialog matches a
+    filament to the tray with the same filament id before the colour (2.13.3:
+    a green Generic PLA pick went to the black Bambu PLA Basic tray). Returns
+    {id: preset} of the filaments whose preset changed."""
     clean = {}
     for k, v in colors.items():
         if not COLOR.match(str(v)):
             raise ValueError(f"bad colour {v!r}")
         clean[int(k)] = str(v).upper()
+    changed: dict[int, str] = {}
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
         if PROJECT not in zin.namelist():
             raise ValueError("not a Bambu Studio project")
@@ -302,5 +328,20 @@ def recolor(src, dst, colors: dict[int, str]):
                         for fid, col in clean.items():
                             if fid <= len(vals):
                                 vals[fid - 1] = col
+                for fid, t in (trays or {}).items():
+                    fid = int(fid)
+                    name = system_preset(ps.get("printer_settings_id"), (t or {}).get("filament_id"))
+                    names = ps.get("filament_settings_id")
+                    if not name or fid not in clean or not isinstance(names, list) or fid > len(names):
+                        continue
+                    if names[fid - 1] != name:
+                        changed[fid] = name
+                    names[fid - 1] = name
+                    for key, val in (("filament_ids", str(t["filament_id"]).strip().upper()),
+                                     ("filament_type", t.get("type"))):
+                        vals = ps.get(key)
+                        if val and isinstance(vals, list) and fid <= len(vals):
+                            vals[fid - 1] = val
                 data = json.dumps(ps, indent=4).encode("utf-8")
             zout.writestr(info, data)
+    return changed

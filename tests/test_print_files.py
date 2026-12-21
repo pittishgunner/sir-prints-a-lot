@@ -177,6 +177,29 @@ gone = q.expire_stale(lambda h: h != "MAC-1")
 check(len(gone) == 1 and q.items()[0]["print"]["state"] == "failed" and "MAC-1" in q.items()[0]["print"]["message"],
       "its bridge went silent: failed, with the computer's name")
 
+print("== store: one printer, one job (the real start time comes a minute later)")
+for it in list(q.items()):
+    q.op({"op": "remove", "id": it["id"]})
+for n in (1, 2):
+    q.op({"op": "add", "title": f"comb {n}", "file": "print_jobs/comb.3mf"}, "claude", {"design_id": 2734165})
+c1, c2 = [i["id"] for i in q.items()]
+q.request_print(c1, "test")
+q.claim("PC-1")
+q.report(c1, "sent", "", None, "PC-1")
+got = q.job_active("comb", "2026-12-20T17:15:00+00:00", 2734165)
+check(got and got["id"] == c1 and got["status"] == "printing", "the sent item starts printing")
+check(q.job_active("comb", "2026-12-20T17:15:55+00:00", 2734165) is None, "the printer's own start: no second item")
+by = {i["id"]: i for i in q.items()}
+check(by[c1]["started"] == "2026-12-20T17:15:55+00:00" and by[c1]["status"] == "printing"
+      and by[c2]["status"] == "queued", "the printing item takes the real start; the next one stays queued")
+check(q.job_matched("2026-12-20T17:15:55+00:00"), "the real start matches the printing item")
+check(len(q.job_ended("finish")) == 1, "the job ends one item")
+got = q.job_active("comb", "2026-12-20T19:00:00+00:00", 2734165)
+check(got and got["id"] == c2, "the next job claims the next item")
+q.job_ended("finish")
+for it in list(q.items()):
+    q.op({"op": "remove", "id": it["id"]})
+
 # ---------------------------------------------------------------- HTTP: several bridges
 print("== bridges: who gets the print, events, older files")
 OPTS = json.dumps({"username": "alex", "password": "pw-123456789", "printer_ip": "1.1.1.1", "access_code": "x",
