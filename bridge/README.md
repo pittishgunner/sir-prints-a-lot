@@ -32,7 +32,9 @@ Runs on **Windows** (tray icon, `install.ps1`) and **macOS** (menu-bar icon,
    started, finished, cancelled) are stored by the app (MariaDB since
    Printer Share 1.16; read-only copy `/config/printer_share/export/events.json`); for
    items with a `session`, the bridge runs a short headless `claude -p` (Haiku)
-   that delivers the event to that session with SendMessage.
+   that delivers the event to that session with SendMessage. Delivered = SendMessage
+   took it (read from the run's tool calls, not from Haiku's words, 1.6.7); that is
+   never sent twice. An event a newer one of the same item has overtaken is dropped.
 
 ## Print files on HA's share (bridge 1.6, app 2.10)
 
@@ -108,6 +110,7 @@ as `frames/check_<time>_<empty|not>.jpg` (last 40).
 | `uia.ps1` | Windows UI Automation helpers; clicks are posted to the control, the mouse doesn't move |
 | `studio_mac.py` | macOS Studio driver (Accessibility, pyobjc): same actions and output, plus `probe` |
 | `convert_3mf.py` | 1.6.6: a project made for another printer (a MakerWorld profile for a P1S, say) converted for this one with this computer's Studio presets (`resources/profiles/BBL`; on a Mac `Contents/Resources/profiles/BBL`), as switching the printer in Studio does |
+| `claude_sessions.py` | 1.6.7: names of the Claude sessions running here, finding the one meant (also used by pshare) |
 | `share_files.py` | HA's share from this computer: its mount, share paths, copying a file there (also used by pshare) |
 | `install.ps1` | Windows: creates `.venv` (pystray, Pillow), sets autostart, starts it |
 | `install_mac.sh` | macOS: creates `.venv` (+ pyobjc), LaunchAgent, starts it |
@@ -142,11 +145,12 @@ and only from the LAN (requests through Cloudflare are refused).
 ## Needs
 
 - This computer on and logged in, with HA's share mounted; Bambu Studio installed and signed in.
-- `claude` CLI signed in for notifications (failed ones, e.g. at the usage
-  limit, are retried every 30 min for ~6 h). The normal sign-in can expire; for
+- `claude` CLI signed in for notifications (when Claude couldn't run,
+  e.g. at the usage limit, they are retried every 30 min for ~6 h). The normal sign-in can expire; for
   unattended use run `claude setup-token` once.
 - Queue items with `file` (a single-plate .3mf on HA's share) and, for
-  notifications, `session` (the Claude session's name).
+  notifications, `session` (the Claude session's name; `pshare.py ... --session me`
+  = the session running it, a shortened name is completed).
 
 Limitations: plate 1 only (one plate per queue item); Studio may change its UI
 in an update (the bridge then fails with what it saw and leaves nothing printed).

@@ -65,6 +65,7 @@ import urllib.request
 import webbrowser
 import zipfile
 
+import claude_sessions
 import convert_3mf
 import share_files
 
@@ -76,7 +77,7 @@ if IS_WIN and os.path.isdir(VENV_SITE):  # autostart uses the base pythonw (no c
     import site
     site.addsitedir(VENV_SITE)
 
-VERSION = "1.6.6"
+VERSION = "1.6.7"
 CONFIG_FILE = os.path.join(HERE, "config.json")
 STATE_FILE = os.path.join(HERE, "state.json")
 LOG_FILE = os.path.join(HERE, "bridge.log")
@@ -161,6 +162,10 @@ DEFAULTS = {
     "heartbeat_s": 30,             # while a print is being prepared or sent
 }
 ACTIVE = {"running", "prepare", "pause", "init", "slicing"}
+NOTIFY_RETRY_S = 1800
+# How often one notification is tried: Claude couldn't run (usage limit, error, timeout): ~6 h;
+# it ran but nothing was sent: a little, the session is probably closed.
+NOTIFY_TRIES = {"failed": 13, "refused": 3, "no_session": 3}
 
 log = logging.getLogger("bridge")
 
@@ -178,6 +183,50 @@ def save_json(path, data):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1)
     os.replace(tmp, path)
+
+
+def notify_outcome(stdout: str, returncode: int | None) -> tuple[str, str]:
+    """What a notify run did, from its tool calls (`--output-format stream-json`), never from
+    what Haiku says about it (1.6.7: its free text read as a failure sent one message ten times).
+    returncode None = stopped at the timeout. (outcome, detail for the log):
+      delivered   SendMessage took the message, or may have (called, but no answer seen):
+                  never send it again, whatever happened to the run afterwards
+      refused     SendMessage was called and only answered with errors
+      no_session  the run ended well without sending: most likely no such session
+      failed      Claude didn't get to do it: usage limit, CLI error, timeout"""
+    calls, sent, final = {}, set(), None
+    for line in (stdout or "").splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if d.get("type") == "result":
+            final = d
+            continue
+        msg = d.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in content if isinstance(content, list) else []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use" and b.get("name") == "SendMessage":
+                calls[b.get("id")] = str((b.get("input") or {}).get("to"))
+                sent.add(b.get("id"))
+            elif b.get("type") == "tool_result" and b.get("tool_use_id") in calls:
+                text = b.get("content")
+                if isinstance(text, list):
+                    text = " ".join(str(t.get("text", "")) for t in text if isinstance(t, dict))
+                if b.get("is_error") or re.search(r'"success"\s*:\s*false', str(text)):
+                    sent.discard(b["tool_use_id"])
+    answer = " ".join(str((final or {}).get("result") or "").split())[-200:]
+    if sent:
+        return "delivered", "to " + ", ".join(sorted({f"'{calls[i]}'" for i in sent}))
+    if returncode is None:
+        return "failed", "timeout"
+    if returncode or final is None or final.get("is_error"):
+        return "failed", answer or f"exit code {returncode}, no result"
+    return ("refused" if calls else "no_session"), answer
 
 
 class Bridge:
@@ -200,6 +249,7 @@ class Bridge:
         self.stop = threading.Event()
         self.notify_q: "queue.Queue[dict]" = queue.Queue()
         self._sent_recently: dict[str, float] = {}
+        self._last_event: dict[str, int] = {}     # item -> seq of its newest event to tell
         self.on_change = lambda: None
         self.studio_version = self._studio_version()
         self.host = platform.node()
@@ -493,6 +543,8 @@ class Bridge:
                 continue
             if ev.get("type") == "sent":
                 self._sent_recently[ev.get("item")] = time.time()
+            if ev.get("item"):
+                self._last_event[ev["item"]] = ev.get("seq", 0)
             self.notify_q.put(ev)
         self.events_seq = data.get("seq", seq)
         self.save_state()
@@ -503,6 +555,10 @@ class Bridge:
                 ev = self.notify_q.get(timeout=1)
             except queue.Empty:
                 continue
+            if self.outdated(ev):
+                log.info("Not telling '%s' about %s %s: something newer happened to it", ev["session"],
+                         ev.get("title"), ev.get("type"))
+                continue
             if ev.get("_retry_at", 0) > time.time():
                 self.notify_q.put(ev)
                 self.stop.wait(5)
@@ -511,30 +567,43 @@ class Bridge:
                 log.info("No claude CLI here (%s): not telling '%s' about %s %s", self.cfg["claude_exe"],
                          ev["session"], ev.get("title"), ev.get("type"))
                 continue
-            text = (f"[Printer Share print bridge] Queue item '{ev.get('title')}' ({ev.get('item')}): {ev.get('type').upper()}. "
-                    f"{ev.get('message') or ''} (at {ev.get('at')}). Queue and comments: tools/pshare/pshare.py queue / prints.")
-            prompt = (f'Deliver one message with the SendMessage tool to the session named "{ev["session"]}" '
-                      f"(call ListAgents first if the name does not resolve). The message text is exactly:\n{text}\n"
-                      "Do nothing else. Afterwards reply DONE, or NOT FOUND if no such session exists.")
-            try:
-                out = subprocess.run([self.cfg["claude_exe"], "-p", "--model", self.cfg["notify_model"],
-                                      "--permission-mode", "dontAsk", "--allowedTools", "SendMessage ListAgents ToolSearch",
-                                      "--no-session-persistence", prompt],
-                                     cwd=self.cfg["notify_cwd"], capture_output=True, text=True, timeout=240,
-                                     encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
-                answer = (out.stdout or out.stderr or "").strip()
-                log.info("Notified '%s' about %s %s: %s", ev["session"], ev.get("title"), ev.get("type"), answer[-200:])
-                ok = answer.endswith("DONE") or "NOT FOUND" in answer
-            except (OSError, subprocess.SubprocessError) as err:
-                log.warning("Notify failed: %s", err)
-                ok = False
-            if not ok:
-                # e.g. the Claude usage limit: try again later (up to ~6 h).
-                tries = ev.get("_tries", 0) + 1
-                if tries <= 12:
-                    ev.update(_tries=tries, _retry_at=time.time() + 1800)
-                    log.info("Will retry that notification in 30 min (attempt %d)", tries + 1)
-                    self.notify_q.put(ev)
+            outcome, detail = self.notify(ev)
+            log.info("Notify '%s' about %s %s: %s (%s)", ev["session"], ev.get("title"), ev.get("type"), outcome, detail)
+            tries = ev.get("_tries", 0) + 1
+            if tries < NOTIFY_TRIES.get(outcome, 0):
+                ev.update(_tries=tries, _retry_at=time.time() + NOTIFY_RETRY_S)
+                log.info("Will retry that notification in %d min (attempt %d)", NOTIFY_RETRY_S // 60, tries + 1)
+                self.notify_q.put(ev)
+
+    def outdated(self, ev) -> bool:
+        """A newer event of the same item waits or was told (e.g. "sent" once it has finished)."""
+        return self._last_event.get(ev.get("item"), 0) > ev.get("seq", 0)
+
+    def notify(self, ev) -> tuple[str, str]:
+        """Tell one event to its Claude session. Returns notify_outcome()."""
+        # The session's name exactly as it is now (diacritics, case), so Haiku has nothing to guess.
+        session = claude_sessions.match(ev["session"], [s["name"] for s in claude_sessions.running()]) or ev["session"]
+        text = (f"[Printer Share print bridge] Queue item '{ev.get('title')}' ({ev.get('item')}): {ev.get('type').upper()}. "
+                f"{ev.get('message') or ''} (at {ev.get('at')}). Queue and comments: tools/pshare/pshare.py queue / prints.")
+        prompt = (f'Deliver one message with the SendMessage tool to the session named "{session}" '
+                  f"(call ListAgents first if the name does not resolve). The message text is exactly:\n{text}\n"
+                  "Send it once, and only to a session with exactly that name. Do nothing else. "
+                  "Afterwards reply DONE, or NOT FOUND if no such session exists.")
+        try:
+            out = subprocess.run([self.cfg["claude_exe"], "-p", "--model", self.cfg["notify_model"],
+                                  "--permission-mode", "dontAsk", "--allowedTools", "SendMessage ListAgents ToolSearch",
+                                  "--no-session-persistence", "--output-format", "stream-json", "--verbose", prompt],
+                                 cwd=self.cfg["notify_cwd"], capture_output=True, stdin=subprocess.DEVNULL, text=True,
+                                 timeout=240, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+        except subprocess.TimeoutExpired as err:      # it may have sent the message before it hung
+            got = err.stdout or ""
+            return notify_outcome(got.decode("utf-8", "replace") if isinstance(got, bytes) else got, None)
+        except (OSError, subprocess.SubprocessError) as err:
+            return "failed", str(err)
+        outcome, detail = notify_outcome(out.stdout, out.returncode)
+        if outcome == "failed" and (out.stderr or "").strip():
+            detail += " | " + " ".join(out.stderr.split())[-200:]
+        return outcome, detail
 
     # -------------------------------------------------------- plate watch
     def frame(self, path):

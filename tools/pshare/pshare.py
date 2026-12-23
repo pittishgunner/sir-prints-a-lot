@@ -16,6 +16,9 @@ Never presses print: printing stays the owner's decision (the API refuses).
   pshare.py queue add "title" [--file PATH] [--session NAME] [--project NAME] [--minutes N] [--note T] [--link URL]
                                                --project: plates that belong together (2.4), by name; a new name makes a
                                                new project. Shown to everyone (viewers too): no private details, unlike --session
+                                               --session: the Claude session the print bridge tells (sent, finished, ...):
+                                               "me" = the one running this command, else its name as in the app; a
+                                               shortened name is completed, one that isn't running here is refused
   pshare.py queue add --link https://makerworld.com/en/models/123#profileId-456   name, picture, time from MakerWorld;
                                                the print is then matched by its design id even under another name
   pshare.py queue edit ID [--title T] [--file PATH] [--session NAME] [--project NAME|""] [--minutes N] [--note T] [--link URL]
@@ -93,6 +96,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bridge"))
+import claude_sessions  # noqa: E402  (bridge/claude_sessions.py: --session names)
 import share_files  # noqa: E402  (bridge/share_files.py: the share's paths, copying a file there)
 
 
@@ -167,6 +171,26 @@ def share_file(path: str, item_id: str | None) -> str:
         sys.exit(str(err))
     print(f"copied to HA's share: {rel}", file=sys.stderr)
     return rel
+
+
+def session_name(name: str) -> str:
+    """--session -> the running Claude session's real name, so the print bridge finds it."""
+    name = name.strip()
+    if not name:
+        return name                              # edit --session "": tell nobody
+    sessions = claude_sessions.running()
+    if name.lower() == "me":
+        return claude_sessions.own_name(sessions) or sys.exit(
+            "--session me: can't tell which Claude session this is, give its name")
+    if not sessions:
+        return name                              # Claude Code's list can't be read here: as given
+    found = claude_sessions.match(name, [s["name"] for s in sessions], shortened=True)
+    if not found:
+        sys.exit(f"no single running Claude session matches --session {name!r} (use --session me for this one). Running:\n  "
+                 + "\n  ".join(sorted(s["name"] for s in sessions)))
+    if found != name:
+        print(f"session: {found}", file=sys.stderr)
+    return found
 
 
 def out(value):
@@ -248,6 +272,8 @@ def main(argv=None):
         body = {"op": a.op}
         fields = {k: getattr(a, k) for k in ("title", "file", "session", "project", "minutes", "note", "link")
                   if getattr(a, k) is not None}
+        if fields.get("session"):
+            fields["session"] = session_name(fields["session"])
         if fields.get("file"):
             fields["file"] = share_file(fields["file"], None if a.op == "add" else a.arg)
         if a.op == "add":
